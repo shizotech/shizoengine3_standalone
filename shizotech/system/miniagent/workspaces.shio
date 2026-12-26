@@ -37,6 +37,7 @@ WS_SAVE_DELTA_MS = 1000;        // session.json is rewritten at most this often 
 WS_EVENT_RESULT_MAX = 16000;    // characters of a tool result kept in an event (chat.json has all of it)
 WS_TURN_ITEMS_MAX = 600;        // items of the running turn kept for a page that opens the session
 WS_TURN_TEXT_MAX = 400000;      // characters of one text / reasoning item of the running turn
+WS_HISTORY_CHUNK_BYTES = 4 * 1024 * 1024; // default chunk of a session history over ShizoNet
 
 // ── small helpers ──────────────────────────────────────────────────────────
 ws_str(v, def = "") {
@@ -160,6 +161,104 @@ ws_chat_from_events(events) {
     return chat;
 }
 
+// Fold the streamed token deltas of one text / reasoning block into one event.
+// A finished turn must not keep hundreds of one-token delta events in the replay
+// window: `chat.json` has the messages and the folded event is what a later page
+// draws. The seq of the folded event is the seq of the last delta in the block,
+// so the window stays ordered. Agent-wrapped deltas are folded per sub-agent id.
+ws_delta_kind(action) {
+    if(!std.is_json(action))
+        return "";
+
+    inner = action;
+
+    if(action.has("agent") && std.is_json(action.agent) && std.is_json(action.agent.action))
+        inner = action.agent.action;
+
+    if(!std.is_json(inner))
+        return "";
+
+    if(inner.has("text") && !std.is_none(inner.text))
+        return "text";
+
+    if(inner.has("reasoning") && !std.is_none(inner.reasoning))
+        return "reasoning";
+
+    return "";
+}
+
+ws_delta_agent(action) {
+    if(std.is_json(action) && action.has("agent") && std.is_json(action.agent))
+        return ws_str(action.agent.id);
+
+    return "";
+}
+
+ws_delta_text(action, kind) {
+    if(!std.is_json(action))
+        return "";
+
+    inner = action;
+
+    if(action.has("agent") && std.is_json(action.agent) && std.is_json(action.agent.action))
+        inner = action.agent.action;
+
+    if(!std.is_json(inner))
+        return "";
+
+    return ws_str(inner[kind]);
+}
+
+ws_delta_set(action, kind, value) {
+    if(!std.is_json(action))
+        return;
+
+    inner = action;
+
+    if(action.has("agent") && std.is_json(action.agent) && std.is_json(action.agent.action))
+        inner = action.agent.action;
+
+    if(std.is_json(inner))
+        inner[kind] = value;
+}
+
+ws_fold_events(events) {
+    out = [];
+
+    for(event : events) {
+        if(!std.is_json(event)) {
+            out.push_back(event);
+            continue;
+        }
+
+        if(event.type != "delta" || !std.is_json(event.action)) {
+            out.push_back(event.copy());
+            continue;
+        }
+
+        kind = ws_delta_kind(event.action);
+
+        if(!kind) {
+            out.push_back(event.copy());
+            continue;
+        }
+
+        last = out.size() ? out[out.size() - 1] : None;
+
+        if(std.is_json(last) && last.type == "delta" && std.is_json(last.action) &&
+           ws_delta_kind(last.action) == kind && ws_delta_agent(last.action) == ws_delta_agent(event.action)) {
+            merged = ws_delta_text(last.action, kind) + ws_delta_text(event.action, kind);
+            ws_delta_set(last.action, kind, merged);
+            last.seq = event.seq;
+            continue;
+        }
+
+        out.push_back(event.copy());
+    }
+
+    return out;
+}
+
 // A tool result in the event window is for the eyes of the owner: a huge one (a
 // whole file, a long command output) is cut to its head and tail there. The
 // agent's own copy in chat.json is not touched.
@@ -188,6 +287,113 @@ ws_clip_event_action(action) {
     out.tool_end.result_chars = n;
 
     return out;
+}
+
+// Keep a long text in the middle: its head and tail, the rest counted out.
+ws_clip_middle(text, max_chars) {
+    t = ws_str(text);
+
+    if(t.length() <= max_chars)
+        return t;
+
+    head = max_chars * 3 / 4;
+    tail = max_chars - head;
+
+    return t.substr(0, head) + "\n… [" + std.string(t.length() - head - tail) + " characters left out] …\n" + t.substr(t.length() - tail);
+}
+
+// A message of a chat.json as the web page reads it: the image / audio payloads
+// are dropped (the dashboard draws only text) and a very long text is clipped.
+// The agent's own chat.json is not touched.
+ws_history_message_web(msg) {
+    if(!std.is_json(msg))
+        return msg;
+
+    out = msg.copy();
+    content = msg.content;
+
+    if(std.is_json(content) && std.is_list(content)) {
+        parts = [];
+
+        for(p : content) {
+            if(std.is_json(p) && std.is_string(p.text))
+                parts.push_back([type = "text", text = ws_str(p.text)]);
+        }
+
+        out.content = parts;
+    } else if(std.is_string(content)) {
+        t = ws_str(content);
+
+        if(t.length() > WS_TURN_TEXT_MAX)
+            out.content = ws_clip_middle(t, WS_TURN_TEXT_MAX);
+    }
+
+    if(msg.has("reasoning_content")) {
+        r = ws_str(msg.reasoning_content);
+
+        if(r.length() > WS_TURN_TEXT_MAX)
+            out.reasoning_content = ws_clip_middle(r, WS_TURN_TEXT_MAX);
+    }
+
+    return out;
+}
+
+// A slice of a chat history: `before` is the exclusive end index, `limit` the
+// most messages, `max_bytes` the most serialized bytes. Scans from the end when
+// a byte budget is given, so the newest messages are the ones that arrive.
+// -> [messages, offset, count, total]; offset is the first message of the slice.
+ws_history_slice(history, before = -1, limit = 0, max_bytes = 0, web = false) {
+    total = std.is_list(history) ? history.size() : 0;
+    before = std.int(before);
+    limit = std.int(limit);
+    max_bytes = std.int(max_bytes);
+
+    if(before < 0 || before > total)
+        before = total;
+
+    if(before < 0)
+        before = 0;
+
+    start = 0;
+
+    if(limit > 0) {
+        start = before - limit;
+
+        if(start < 0)
+            start = 0;
+    }
+
+    out = [];
+
+    if(max_bytes > 0) {
+        bytes = 0;
+
+        for(i = before - 1; i >= start; i--) {
+            m = web ? ws_history_message_web(history[i]) : history[i];
+            size = std.string(m).length();
+
+            // one message may be bigger than the budget; it still arrives
+            if(out.size() && bytes + size > max_bytes)
+                break;
+
+            out.push_back(m);
+            bytes += size;
+        }
+
+        rev = [];
+
+        for(i = out.size() - 1; i >= 0; i--)
+            rev.push_back(out[i]);
+
+        out = rev;
+    } else {
+        for(i = start; i < before; i++)
+            out.push_back(web ? ws_history_message_web(history[i]) : history[i]);
+    }
+
+    offset = before - out.size();
+
+    return [messages = out, offset = offset, count = out.size(), total = total];
 }
 
 // A short project-agent note for every real workspace. Generic and never
@@ -820,7 +1026,21 @@ class SessionManager {
             if(s.status == "queued" && !queue_contains(s.id))
                 queue.push_back(s.id);
 
-            if(restarted)
+            // old session.json files (before terminal folding) still carry raw token
+            // deltas; fold them when the terminal session is loaded and persist the
+            // smaller replay window once.
+            folded_changed = false;
+
+            if(s.status == "done" || s.status == "failed" || s.status == "question" || s.status == "stopped") {
+                folded = ws_fold_events(s.events);
+
+                if(folded.size() != s.events.size()) {
+                    s.events = folded;
+                    folded_changed = true;
+                }
+            }
+
+            if(restarted || folded_changed)
                 save_session(sid);
         }
 
@@ -2230,6 +2450,11 @@ class SessionManager {
             token_usage = s.token_usage,
         ]);
         live_text_seqs[s.id] = e.seq;
+
+        // the turn is over: the replay window keeps one event per text/reasoning
+        // block, not hundreds of streamed deltas.
+        s.events = ws_fold_events(s.events);
+
         save_session(s.id);
         emit_finished_task(s);
 
@@ -3727,6 +3952,33 @@ workspaces_api_register(server, cfg, api_token, registry = None) {
         s.turn = ctx.manager.turn_log(sid);
         s.turn_seq = now_s ? now_s.seq : s.seq;
         s.status = now_s ? now_s.status : s.status;
+
+        // The web page asks for a chunk: a long transcript (images, huge tool
+        // results) would not travel over ShizoNet in one answer. Without these
+        // parameters the complete history is returned, as before.
+        total = history.size();
+        before = node_api_int(req.query_params, "history_before", total);
+        limit = node_api_int(req.query_params, "history_limit", 0);
+        max_bytes = node_api_int(req.query_params, "history_max_bytes", 0);
+        web_view = node_api_get(req.query_params, "history_view") == "web";
+
+        part = ws_history_slice(history, before, limit, max_bytes, web_view);
+
+        s.chat_history = part.messages;
+        s.chat_history_total = part.total;
+        s.chat_history_offset = part.offset;
+        s.chat_history_count = part.count;
+        s.chat_history_more = json.bool(part.offset > 0);
+
+        if(web_view) {
+            t = ws_str(s.live_text);
+
+            if(t.length() > WS_TURN_TEXT_MAX)
+                t = ws_clip_middle(t, WS_TURN_TEXT_MAX);
+
+            s.live_text = t;
+        }
+
         return node_api_ok(s);
     });
 

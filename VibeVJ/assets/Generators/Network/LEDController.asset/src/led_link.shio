@@ -1,0 +1,425 @@
+//The connection to one of our own LED controllers (ESP32, _microcontroller/esp_shizoscriptV3): its status, its show,
+//recorded animations, backups. No user interface: _testing/led_controller_link.shio runs it with a controller that is
+//the script of the firmware.
+//
+//The commands (ShizoNet gets, data/show.shio of the firmware): led_info, led_control, led_backup_get / _set,
+//led_store_get / _set, led_setup_get / _set, led_clip_begin / _chunk / _end / _info / _read. Answers are JSON as text.
+//Everything that waits for the network runs in the worker thread of the link: add_job(). Never call request() from a
+//widget callback.
+
+LED_LINK_POLL_MS = 700;
+LED_LINK_LOST_MS = 5000;
+LED_LINK_TIMEOUT = 1500;
+LED_CLIP_CHUNK_BYTES = 32000;   //the controller writes a part in one go, its show stands still for that long
+LED_CLIP_MAX_BYTES = 4194304;   //CLIP_MAX_BYTES of the firmware
+LED_CLIP_FRAMES_PER_BEAT = 16;
+LED_CLIP_FPS = 30;              //without the timeline
+LED_BACKUP_DIR = "led_controllers";
+LED_SETUP_VARIANT = "vibevj";    //the arrangement that comes from here (led_setup.shio)
+
+//The arrangements the controller has already stay when they are for the same pieces
+led_setup_keep_variants(made, old) {
+	if(!old || !std.is_json(old.variants) || !std.is_json(old.pieces) || old.pieces.size() != made.pieces.size())
+		return;
+	for(v : old.variants) {
+		if(v.id != LED_SETUP_VARIANT && std.is_json(v.places) && v.places.size() == made.pieces.size())
+			made.variants.push_back(v);
+	}
+}
+
+class led_link {
+	net = None;
+	mac = "";
+
+	status = None;     //the last led_info, None: no answer yet
+	answered = 0;      //std.millis_steady() of it
+	revision = 0;      //goes up with every new status
+
+	//What a job is doing, for the user interface
+	job_text = "";
+	job_progress = 0.0;
+	job_error = "";
+	job_done = "";
+
+	controls = None;   //changes that wait to be sent, a newer value of a key replaces the older one
+	jobs = [];
+	alive = true;
+	started = false;
+
+	__init__(net_) {
+		net = net_;
+	}
+
+	start() {
+		if(started)
+			return;
+		started = true;
+		//The thread holds the link until stop() ends it: with [this] a step that waits for the network would find it freed.
+		//Not in a member, or both would hold each other
+		var me = this;
+		worker = std.thread([me]() { me.run_worker(); });
+		worker.run();
+	}
+
+	stop() {
+		alive = false;
+	}
+
+	select(mac_) {
+		if(mac_ == mac)
+			return;
+		mac = mac_;
+		status = None;
+		answered = 0;
+		controls = None;
+		revision++;
+	}
+
+	online() {
+		return status && std.millis_steady() - answered < LED_LINK_LOST_MS ? true : false;
+	}
+
+	device() {
+		if(!mac)
+			return None;
+		dev = net.find_device(mac);
+		if(!dev || dev.type() == "artnet")
+			return None;
+		return dev;
+	}
+
+	//The JSON answer of a command, None without one
+	request(cmd, data = None, timeout = LED_LINK_TIMEOUT) {
+		dev = device();
+		if(!dev)
+			return None;
+		text = None;
+		try {
+			text = dev.get(cmd, data, timeout);
+		}
+		catch(e) {}
+		if(!std.is_string(text))
+			return None;
+		return std.json(text);
+	}
+
+	take_status(s) {
+		if(!s || !s.has("version"))
+			return false;
+		//ShizoScript writes an empty list and an empty object the same way
+		for(key : ["scenes", "clips"]) {
+			if(!std.is_json(s[key]))
+				s[key] = [];
+		}
+		status = s;
+		answered = std.millis_steady();
+		revision++;
+		return true;
+	}
+
+	//One or more keys of show_control() of the firmware, sent by the worker
+	control(change) {
+		if(!controls)
+			controls = [];
+		for(i = 0; i < change.size(); i++)
+			controls[change.key(i)] = change[i];
+	}
+
+	busy() {
+		return job_text != "" || jobs.size() > 0;
+	}
+
+	//fn(link) runs in the worker. It returns "" when it worked, else what went wrong
+	add_job(text, done, fn) {
+		jobs.push_back([text = text, done = done, fn = fn]);
+	}
+
+	run_job(job) {
+		job_text = job.text;
+		job_progress = 0.0;
+		job_error = "";
+		job_done = "";
+		fn = job.fn;
+		error = "";
+		try {
+			error = fn(this);
+		}
+		catch(e) {
+			error = std.string(e);
+		}
+		if(error)
+			job_error = error;
+		else
+			job_done = job.done;
+		job_text = "";
+		revision++;
+	}
+
+	//One step of the worker. False: nothing to do right now
+	step() {
+		if(controls) {
+			change = controls;
+			controls = None;
+			take_status(request("led_control", std.string(change)));
+			return true;
+		}
+		if(jobs.size() > 0) {
+			job = jobs[0];
+			jobs.erase(0);
+			run_job(job);
+			take_status(request("led_info"));
+			return true;
+		}
+		if(mac && std.millis_steady() - last_poll >= LED_LINK_POLL_MS) {
+			last_poll = std.millis_steady();
+			take_status(request("led_info"));
+		}
+		return false;
+	}
+
+	last_poll = -100000;
+
+	run_worker() {
+		for(alive) {
+			moved = false;
+			try {
+				moved = step();
+			}
+			catch(e) {
+				std.warn("LED controller: ", e);
+			}
+			std.sleep(moved ? 30 : 20);
+		}
+	}
+
+	// ---- animations ----
+
+	//clip: [id (optional: the one the scenes of a backup know), name, fps, beats, frame_bytes, per_chunk, frames, chunks = [std.buffer, ...]] of led_recorder
+	send_clip(clip) {
+		r = request("led_clip_begin", std.string([name = clip.name, id = clip.has("id") ? clip.id : "", frames = clip.frames, fps = clip.fps, beats = clip.beats,
+			frame_bytes = clip.frame_bytes, per_chunk = clip.per_chunk]), 10000);
+		if(!r)
+			return "The controller does not answer.";
+		if(!r.ok)
+			return r.error;
+		for(i = 0; i < clip.chunks.size(); i++) {
+			r = None;
+			for(n = 0; n < 4 && !r; n++) //a part that arrived twice is no problem for the controller
+				r = request("led_clip_chunk", [i = i, data = clip.chunks[i]], 4000);
+			if(!r)
+				return "The connection broke while the animation was sent.";
+			if(!r.ok)
+				return r.error;
+			job_progress = (i + 1.0) / clip.chunks.size();
+		}
+		r = request("led_clip_end", None, 10000);
+		if(!r)
+			return "The controller does not answer.";
+		return r.ok ? "" : r.error;
+	}
+
+	//An animation of the controller as send_clip() takes it, a text when it can not be read
+	fetch_clip(id) {
+		info = request("led_clip_info", id);
+		if(!info || !info.has("chunks"))
+			return "The animation can not be read.";
+		clip = [name = info.name, fps = info.fps, beats = info.beats, frame_bytes = info.frame_bytes, per_chunk = info.per_chunk,
+			frames = info.frames, chunks = []];
+		for(i = 0; i < info.chunks; i++) {
+			part = None;
+			for(n = 0; n < 4 && !part; n++) {
+				dev = device();
+				if(dev)
+					part = dev.get("led_clip_read", [id = id, i = i], 4000);
+				if(!part || std.is_string(part) || part.size() == 0)
+					part = None;
+			}
+			if(!part)
+				return "The connection broke while an animation was read.";
+			clip.chunks.push_back(part);
+		}
+		return clip;
+	}
+
+	// ---- the setup in space ----
+
+	//made: the setup of led_setup_build() (led_setup.shio). The arrangements made on the controller stay
+	send_setup(made) {
+		old = request("led_setup_get", None, 5000);
+		if(!old || !old.has("setup"))
+			return online() ? "The firmware of the controller is too old for this. Update it first." : "The controller does not answer.";
+		led_setup_keep_variants(made, old.setup);
+		r = request("led_setup_set", std.string(made), 10000);
+		if(!r)
+			return "The controller does not answer.";
+		return r.has("leds") ? "" : r.error;
+	}
+
+	// ---- backup ----
+
+	//Everything of the controller (LED setup, effects, scenes, animations, the layout of the LED Mapper) into a folder
+	save_backup(folder) {
+		data = request("led_backup_get", None, 5000);
+		if(!data)
+			return "The controller does not answer.";
+		layout = device().get("led_store_get", "ledmapper", 5000);
+		if(std.is_string(layout) && layout != "")
+			data.ledmapper = layout;
+		data.clips = [];
+		clips = status ? status.clips : [];
+		fileio.mkdir(folder);
+		for(i = 0; i < clips.size(); i++) {
+			clip = fetch_clip(clips[i].id);
+			if(std.is_string(clip))
+				return clip;
+			for(c = 0; c < clip.chunks.size(); c++) {
+				if(!fileio.write_file(folder + "/clip" + i + "_" + c + ".bin", clip.chunks[c]))
+					return "The backup can not be written to " + folder;
+			}
+			data.clips.push_back([id = clips[i].id, name = clip.name, fps = clip.fps, beats = clip.beats, frame_bytes = clip.frame_bytes,
+				per_chunk = clip.per_chunk, frames = clip.frames, chunks = clip.chunks.size()]);
+			job_progress = (i + 1.0) / clips.size();
+		}
+		//Written last: a folder without it is no backup
+		return fileio.write_json(folder + "/backup.json", data) ? "" : "The backup can not be written to " + folder;
+	}
+
+	load_backup(folder) {
+		data = fileio.read_json(folder + "/backup.json");
+		if(!data || data.format != "shizo-led-backup")
+			return "No backup in " + folder;
+		clips = std.is_json(data.clips) ? data.clips : [];
+		layout = data.has("ledmapper") ? data.ledmapper : "";
+		data.erase("clips");
+		data.erase("ledmapper");
+
+		r = request("led_backup_set", std.string(data), 5000);
+		if(!r)
+			return "The controller does not answer.";
+		if(!r.ok)
+			return r.error;
+		if(layout) {
+			r = request("led_store_set", [key = "ledmapper", text = layout], 5000);
+			if(!r || !r.ok)
+				return r ? r.error : "The controller does not answer.";
+		}
+		for(i = 0; i < clips.size(); i++) {
+			clip = clips[i];
+			count = clip.chunks;
+			clip.chunks = [];
+			for(c = 0; c < count; c++)
+				clip.chunks.push_back(fileio.read_file(folder + "/clip" + i + "_" + c + ".bin"));
+			error = send_clip(clip);
+			if(error)
+				return error;
+		}
+		return "";
+	}
+}
+
+//Records what VibeVJ sends to a controller over Art-Net: frame by frame the bytes of all its outputs
+class led_recorder {
+	node = None;         //the Art-Net device
+	layout = None;       //layout of the status of the controller
+	name = "";
+	length = 0.0;        //in beats, or in seconds without the timeline
+	by_beat = true;
+	started = false;
+	start_pos = 0.0;
+	clock = 0.0;
+	frames = 0;
+	written = 0;
+	per_chunk = 1;
+	chunks = [];
+	part = None;
+	done = false;
+
+	//"" or why it can not record
+	begin(node_, layout_, name_, beats, by_beat_, bpm) {
+		node = node_;
+		layout = layout_;
+		name = name_;
+		by_beat = by_beat_;
+		if(!node)
+			return "The controller is no Art-Net node right now.";
+		if(!layout || layout.frame_bytes < 1)
+			return "The controller has no LEDs set up.";
+		length = by_beat ? std.float(beats) : beats * 60.0 / math.max(30.0, bpm);
+		frames = math.max(1, std.int(math.round(length * (by_beat ? LED_CLIP_FRAMES_PER_BEAT : LED_CLIP_FPS))));
+		if(frames * layout.frame_bytes > LED_CLIP_MAX_BYTES)
+			return "Too long: with this LED setup " + std.int(LED_CLIP_MAX_BYTES / layout.frame_bytes / (frames / std.float(beats)) / 4) + " bars fit.";
+		per_chunk = math.max(1, std.int(LED_CLIP_CHUNK_BYTES / layout.frame_bytes));
+		return "";
+	}
+
+	read_frame() {
+		frame = std.buffer();
+		for(o = 0; o < layout.outputs; o++)
+			frame.append(node.get_artnet_buffer(o * layout.universes_per_output, 0, layout.output_bytes));
+		return frame;
+	}
+
+	//Every frame of VibeVJ. True when the last frame is in
+	update(pos, delta_seconds) {
+		if(done)
+			return true;
+		if(!started) {
+			//With the timeline on the next bar, so the animation starts on the one
+			if(by_beat && math.mod(pos, 4.0) > 0.2)
+				return false;
+			started = true;
+			start_pos = by_beat ? math.floor(pos / 4.0) * 4.0 : 0.0;
+		}
+		clock += delta_seconds;
+		at = by_beat ? pos - start_pos : clock;
+		//The timeline was moved back or stopped and started again: from the beginning
+		if(at < 0.0) {
+			start_pos = pos;
+			at = 0.0;
+		}
+		due = math.min(frames, std.int(math.floor(at * (by_beat ? LED_CLIP_FRAMES_PER_BEAT : LED_CLIP_FPS))) + 1);
+		if(due <= written)
+			return false;
+		frame = read_frame();
+		//A slow frame of VibeVJ stands for all the frames it took
+		for(written < due) {
+			if(!part)
+				part = std.buffer();
+			part.append(frame);
+			written++;
+			if(written % per_chunk == 0 || written == frames) {
+				chunks.push_back(part);
+				part = None;
+			}
+		}
+		done = written >= frames;
+		return done;
+	}
+
+	progress() {
+		return written / std.float(math.max(1, frames));
+	}
+
+	clip() {
+		return [name = name, fps = LED_CLIP_FPS, beats = by_beat ? std.int(length) : 0, frame_bytes = layout.frame_bytes,
+			per_chunk = per_chunk, frames = frames, chunks = chunks];
+	}
+}
+
+//The outputs of a controller as a group of the LED Mapper (state of LEDMapper.asset, fixture_scenes): a strip per output,
+//one below the other over the picture, with the address the controller listens on
+led_mapper_group(status, mac) {
+	segments = [];
+	types = status.layout.types;
+	for(i = 0; i < types.size(); i++) {
+		t = types[i];
+		if(t.leds < 1)
+			continue;
+		y = (i + 1.0) / (types.size() + 1.0);
+		//rgb_type 1 = RGB: the controller sorts the colours itself. is_rgbw 0 RGB, 1 RGBW, 2 RGBWW
+		name = status.output_names && i < status.output_names.size() ? status.output_names[i] : "";
+		segments.push_back([name = name != "" ? name : "Output " + (i + 1), width = t.leds, height = 1, start_pos = [x = 0.05, y = y], end_pos = [x = 0.95, y = y],
+			rgb_type = 1, is_rgbw = math.clamp(t.channels - 3, 0, 2), universe = i * status.layout.universes_per_output, channel = 0]);
+	}
+	return [name = status.name, device_mac = mac, start_universe = 0, start_channel = 0, wrap_leds = 0, segments = segments];
+}

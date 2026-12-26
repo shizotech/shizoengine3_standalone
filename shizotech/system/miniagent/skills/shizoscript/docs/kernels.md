@@ -442,11 +442,14 @@ memory. The JIT removes that, with exactly the semantics of the VM:
   it, so the test does not need clang on the box.
 - **Cache**: the library is stored as `k_<hash>.so` / `.dll` in `SHZ_KERNEL_CACHE`, else
   `$XDG_CACHE_HOME/shizoscript/kernels`, `~/.cache/shizoscript/kernels` or
-  `%LOCALAPPDATA%\shizoscript\kernels`. The hash covers the C source, the compiler command, the
-  flags and the JIT version, so a changed kernel, compiler or flag set never loads a stale
-  library; the ahead of time hash of the same kernel covers the source and the JIT version only
-  (below), so AOT code is portable between compilers and machines. A library is compiled into a
-  temporary name and renamed, so concurrent processes never load a half written file. The files of
+  `%LOCALAPPDATA%\shizoscript\kernels`. The hash covers the generated C function text, the compiler
+  command, the flags and the JIT version - not the `/* kernel NAME (FILE:LINE) */` comment, which stays
+  in the generated `.c` file only. So a changed kernel, compiler or flag set never loads a stale
+  library, and the same kernel text in another file or one line lower is one cache entry; the ahead of
+  time hash of the same kernel covers the generated C function text and the JIT version only (below), so AOT code is
+  portable between compilers and machines. A library is compiled into a temporary name and renamed,
+  so concurrent processes never load a half written file. A hit updates the library's `last_write_time`,
+  so the sweep below keeps the least recently used libraries, not the ones written last. The files of
   a compile (the generated `.c`, the object file, the import library, the half written library)
   live in the `tmp` subdirectory of the cache and are removed with the compile; every name carries
   the process id of the compiling process, `k_<hash>.p<pid>.<counter>`, so parallel processes never
@@ -454,9 +457,9 @@ memory. The JIT removes that, with exactly the semantics of the VM:
   sweeps the cache: files of compiles whose process is gone are removed (a name with a live process
   id is never touched); names without a `p<pid>` part - the layouts before, `k_<hash>.<pid>.<counter>`
   and `k_<hash>.<counter>.<pid>`, where the pid cannot be told from the counter (a counter of 1 is the
-  pid of init) - count as untagged and go when they are older than 10 minutes; and only the newest
-  libraries are kept, `SHZ_KERNEL_CACHE_MAX` of them (default 64, 0 keeps
-  everything). The sweep runs in the directory resolution and not on the compile, so a process
+  pid of init) - count as untagged and go when they are older than 10 minutes; and only the least recently used
+libraries are kept, `SHZ_KERNEL_CACHE_MAX` of them (default 64, 0 keeps
+everything). The sweep runs in the directory resolution and not on the compile, so a process
   that only **loads** cached libraries - and never compiles - cleans the cache too, and
   `std.kernel_cache_dir()` resolves (and, for the first call of a process, sweeps) it - a trigger
   that needs no C compiler. `std.kernel_jit_compiler()` resolves it as well, and the first resolution
@@ -468,7 +471,9 @@ memory. The JIT removes that, with exactly the semantics of the VM:
   write. Tests: `_testing/kernels.shio`, `_testing/kernels_bitmap.shio`,
   `_testing/kernels_licm.shio` (the loop-invariant code motion of the optimizer, issue #222),
   `_testing/kernel_jit_cache_222.shio` (the sweep, issue #591),
-  `_testing/kernel_jit_cache_names_591.shio` (the sweep and the library names, with child processes).
+  `_testing/kernel_jit_cache_names_591.shio` (the sweep and the library names, with child processes),
+  `_testing/kernel_jit_cache_953.shio` (the cache key without the file/line comment and the LRU touch,
+  issue #953).
 - **Policy** (`std.kernel_jit(...)`, initial value from `SHZ_KERNEL_JIT`):
   - `auto` (default): the first launch of a kernel starts compiling it on the script's thread pool and runs on
     the VM; the launches after the library is loaded run native code (also when it comes from the cache, loading
@@ -526,9 +531,11 @@ generator). Consequences:
 - what invalidates it: an interpreter whose code generator or prelude differs (a new version), a
   bumped `SHZK_JIT_VERSION`, or a kernel whose source changed. Those kernels simply do not match
   and run on the JIT / VM.
-- the JIT cache file name covers the same C source **plus** the compiler command and the flags, so
-  a JIT library is never shared between two compilers: `SHZ_KERNEL_CC=cl` and
-  `SHZ_KERNEL_CC=cl.exe` produce two JIT libraries with one and the same AOT hash.
+- the JIT cache file name covers the generated C function text **plus** the compiler command and the
+  flags, so a JIT library is never shared between two compilers: `SHZ_KERNEL_CC=cl` and
+  `SHZ_KERNEL_CC=cl.exe` produce two JIT libraries with one and the same AOT hash. The
+  `/* kernel NAME (FILE:LINE) */` comment is not in the key, so moving a kernel or its script does
+  not invalidate the library.
 
 **The prelude is an ABI, not just text (issue #222).** The generated C is compiled into a separate library,
 so every struct it shares with the interpreter is part of the boundary: `SHZK_JIT_PRELUDE` mirrors

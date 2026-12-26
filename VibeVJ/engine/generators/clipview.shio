@@ -7,6 +7,11 @@ using eigen;
 
 CLIP_KEY_DELETE = 261;    //GLFW key codes
 CLIP_KEY_BACKSPACE = 259;
+LAYER_SWITCH_W = 30;      //Solo and Bypass in the head of a layer
+LAYER_BLEND_ADD = 1;      //the blend mode Add of layerblend.glsl
+FADE_PRESETS = [0.0, 0.5, 1.0, 2.0, 4.0]; //seconds, the buttons "Fade" below the grid
+
+def clip_view_do(id, action);
 
 class clipview
 {
@@ -26,11 +31,19 @@ class clipview
 	managed out_ctrl = None;
 	
 	managed livemode = None;
+	managed clip_menu_btn = None; //the menu of a right click on a clip or the head of a layer: a button of no size under the cursor
 	
 	active_preview = None;
 	active_cells = [];
 	
 	layer_controls = [];
+	clips_made = 0;    //counts up with every clip and layer that is made
+	column_names = []; //the names the user gave the columns, "" for "Column n"
+	managed set_bar = None;    //the row between In and Out: what goes for the whole set
+	managed set_master = None;
+	loaded_master = None;      //the value of set_master to set once the project is loaded, None: nothing to do
+	fades_end = 0;             //where the fade times end, in pixels
+	fade_btns = [];            //[btn=, time=]: a fade time for every layer
 	
 	reset_active_state = false;
 	link_shaders_lazy = false;
@@ -58,19 +71,8 @@ class clipview
 			.show_grid(true);
 
 		livemode = grid.add_item(-1,-1).pushbutton("Live").tooltip("Locks the grid for playing: no [[clip]] can be moved or selected. Starting clips keeps working.\n[[wiki:Clipview#live]]").anchor(0);
-		livemode.on_change([this, grid](v){
-			for(i = 0; i < grid.rows(); i++) {
-				for(j = 0; j < grid.cols(); j++) {
-					item = grid.get_item_at(i,j);
-					if(item)
-						item.attr.preview_btn.visible(!v);
-						item.attr.hidden_label.visible(v);
-						item.attr.trigger_btn.hide_config_menu(true);
-						item.attr.trigger_btn.anchor_bottom(v ? 0 : 20);
-						item.refresh_layout();
-				}
-			}
-			grid.dragdrop_enabled(!v);
+		livemode.on_change([this](v){
+			this.apply_live(v);
 		});
 
 		preview_area = cnt.window("Preview").anchor_left(0).anchor_right(0.5, "percent").fixed_height(200).anchor_bottom(0).movable_y(true).clamp_move(false).resizable_right(true);
@@ -174,6 +176,14 @@ class clipview
 		input_ctrl = cnt_area.control("IN", "default_io").caption("In").anchor_left(0).anchor_bottom(0).fixed_height(25).fixed_width(50);
 		out_ctrl = cnt_area.control("OUT", "default_io").caption("Out").anchor_right(0).anchor_bottom(0).fixed_height(25).fixed_width(60).as_output(true);
 		
+		build_set_bar();
+
+		clip_menu_btn = cnt_area.button_popup("").side("auto").transparent(true)
+			.anchor_left(0).anchor_top(0).fixed_width(1).fixed_height(1).overlay(true);
+		clip_menu_btn.on_screen(true).autoclose(true);
+		clip_menu_btn.popup().content().layout(nanogui.layout_vertical());
+		clip_menu_btn.popup().content().fixed_width(230);
+		
 		add_composition_shader();
 		
 		set_size(3,4);
@@ -187,6 +197,31 @@ class clipview
 			if(ctrl2 == this.input_ctrl)
 				this.link_shaders_lazy = true;
 		});
+	}
+
+	//Live (the lock for playing) on every clip of the grid: name tags become labels, the picture fills the cell, the
+	//options of the trigger go. Off gives them back (before 2026-12-06 the options stayed hidden until a reload)
+	apply_live(v) {
+		for(i = 0; i < grid.rows(); i++) {
+			for(j = 0; j < grid.cols(); j++) {
+				cell = grid.get_item_at(i,j);
+				if(cell)
+					apply_live_cell(cell, v);
+			}
+		}
+		grid.dragdrop_enabled(!v);
+	}
+
+	//A clip made while Live is on gets it too (a clip of MCP add_item, an undo, a CueList, a swap): it came with a
+	//name tag that could be pressed (2026-12-06)
+	apply_live_cell(cell, v) {
+		if(!cell || !cell.attr.trigger_btn || !cell.attr.preview_btn)
+			return;
+		cell.attr.preview_btn.visible(!v);
+		cell.attr.hidden_label.visible(v);
+		cell.attr.trigger_btn.hide_config_menu(v ? true : false);
+		cell.attr.trigger_btn.anchor_bottom(v ? 0 : 20);
+		cell.refresh_layout();
 	}
 
 	dispatch(cmd, value) {	
@@ -215,6 +250,73 @@ class clipview
 		}
 		
 		return None;
+	}
+
+	//[clips = whether there is a clip, live = whether one runs, laid_over = whether one runs over another one and lets
+	//it through (a blend mode of its layer other than No Blend)]
+	play_state() {
+		state = [clips = false, live = false, laid_over = false];
+		for(row = 0; row < grid.rows() && !state.clips; row++) {
+			for(col = 0; col < grid.cols() && !state.clips; col++) {
+				if(grid.get_item_at(row, col))
+					state.clips = true;
+			}
+		}
+		blended = false; //a layer above that runs and lets through what is below
+		for(row = 0; row < active_cells.size() && row < layer_controls.size(); row++) {
+			if(!active_cells[row])
+				continue;
+			state.live = true;
+			if(blended)
+				state.laid_over = true;
+			blend = layer_controls[row].blend;
+			if(blend && blend.value() != 0)
+				blended = true;
+		}
+		return state;
+	}
+
+	//Every clip: [[key ("row:col"), name, live], ...], what runs first
+	clip_list() {
+		running = [];
+		others = [];
+		for(row = 0; row < grid.rows(); row++) {
+			for(col = 0; col < grid.cols(); col++) {
+				cell = grid.get_item_at(row, col);
+				if(!cell || !cell.attr.item)
+					continue;
+				name = cell.attr.layer_name ? std.string(cell.attr.layer_name.value()) : "";
+				live = row < active_cells.size() && active_cells[row] == cell;
+				entry = [key = row + ":" + col, name = name ? name : "Clip " + (col + 1), live = live];
+				if(live)
+					running.push_back(entry);
+				else
+					others.push_back(entry);
+			}
+		}
+		for(c : others)
+			running.push_back(c);
+		return running;
+	}
+
+	//For the Show view (assets/Views/Show.asset): the clips that are live, from the top layer down. Cheap: it is asked
+	//about once a second
+	show_state() {
+		state = [kind = "mix", layers = layer_controls.size(), has_clips = play_state().clips, clips = []];
+		cover = ""; //the layer above with No Blend: nothing below it is seen (layerblend.glsl)
+		for(row = 0; row < active_cells.size() && row < layer_controls.size(); row++) {
+			cell = active_cells[row];
+			if(!cell || !cell.attr.item)
+				continue;
+			ctrls = layer_controls[row];
+			name = cell.attr.layer_name ? cell.attr.layer_name.value() : "";
+			layer = ctrls.name.value();
+			state.clips.push_back([row = row, name = name ? name : "Clip " + (cell.col() + 1), layer = layer ? layer : "Layer " + (row + 1),
+				blend = ctrls.blend ? ctrls.blend.selected_text() : "", off = layer_off(row) ? 1 : 0, covered_by = cover, out = cell.attr.item.dispatch("get_default_output")]);
+			if(!layer_off(row) && ctrls.blend && ctrls.blend.value() == 0)
+				cover = layer ? layer : "Layer " + (row + 1);
+		}
+		return state;
 	}
 
 	set_size(rows, cols) {
@@ -253,20 +355,15 @@ class clipview
 		for(i = old_cols; i < grid.cols(); i++) {
 			if(grid.get_header_top_item(i))
 				continue;
-			trigger_btn = grid.add_header_top_item(i).controlbutton("COLUMN"+(i+1), "layer_trigger_"+i).caption("Column " + (i+1)).anchor(0).hide_config_menu();
-			trigger_btn.get_button().icon(nanogui.icon("play")).tooltip("Start every [[clip]] in [[column]] " + (i+1)); //the small play icon says it triggers
+			//A hold button: its release lets go of the clips with Trigger Hold it started, as the release of their own
+			//picture does (before 2026-12-06 they stayed live for good)
+			trigger_btn = grid.add_header_top_item(i).controlbutton("COLUMN"+(i+1), "layer_trigger_"+i).caption(column_name(i)).anchor(0).hide_config_menu().hold(true);
+			trigger_btn.get_button().icon(nanogui.icon("play")).tooltip("Start every [[clip]] in [[column]] " + (i+1) + ". Right click: give the column a name\n[[wiki:Clipview#the-parts]]"); //the small play icon says it triggers
+			trigger_btn.get_button().on_context_menu([this, i, trigger_btn](pos){
+				this.open_column_menu(i, trigger_btn, pos);
+			});
 			trigger_btn.callback([this, i](v){
-				if(!v)
-					return;
-				for(r = 0; r < this.grid.rows(); r++) {
-					item = grid.get_item_at(r, i);
-					if(item && item.attr.trigger_btn)
-						cb = item.attr.trigger_btn.callback();
-						cb(true);
-					else
-						cb = this.layer_controls[r].stop_btn.callback();
-						cb(true);
-				}
+				this.trigger_column(i, v);
 			});
 		}
 		
@@ -288,7 +385,194 @@ class clipview
 		
 	}
 
+	//The column col pressed (v true) or released: every clip of it starts, a layer without a clip there stops (its
+	//autoplay goes on: the column is no Stop button, 2026-12-06). The release lets go of its clips with Trigger Hold
+	trigger_column(col, v) {
+		for(r = 0; r < grid.rows(); r++) {
+			cell = grid.get_item_at(r, col);
+			has_clip = cell && cell.attr.trigger_btn ? true : false;
+			if(!v) {
+				if(has_clip && cell.attr.trigger_mode && cell.attr.trigger_mode.value() == 1) {
+					cb = cell.attr.trigger_btn.callback();
+					cb(false);
+				}
+				continue;
+			}
+			if(has_clip) {
+				cb = cell.attr.trigger_btn.callback();
+				cb(true);
+			}
+			else if(r < layer_controls.size() && layer_controls[r])
+				stop_layer(r);
+		}
+	}
+
+	//Starts the clip of the cell row, col for autoplay, Previous and Next. False: none there, one they skip (Exclude,
+	//Trigger Hold), or one that is still being made: a clip gets its settings after its cell, and Next right after a
+	//Ctrl+Z that makes a clip again ended with "'value' is not a function" (2026-12-24)
+	play_auto(row, col) {
+		cell = grid.get_item_at(row, col);
+		if(!cell || !cell.attr.trigger_btn || !cell.attr.trigger_mode || !cell.attr.autoplay_exclude || !cell.attr.transition)
+			return false;
+		if(cell.attr.autoplay_exclude.value() || cell.attr.trigger_mode.value() != 0)
+			return false;
+		trigger = cell.attr.trigger_btn.callback();
+		trigger(true);
+		return true;
+	}
+
+	//The next clip of the row in the direction dir (-1: to the left, 1: to the right), round the end of the row, the
+	//clip that plays last. No clip live: the first one, to the left the last one (#374)
+	play_neighbour(row, dir) {
+		cols = grid.cols();
+		cur = active_cells[row] ? active_cells[row].col() : (dir > 0 ? -1 : cols);
+		for(i = 1; i <= cols; i++) {
+			col = cur + dir * i;
+			if(col < 0)
+				col += cols;
+			if(col >= cols)
+				col -= cols;
+			if(play_auto(row, col))
+				return true;
+		}
+		return false;
+	}
+
+	//Solo and Bypass: a layer that is not seen lets the layers below through (LAYER_OFF in layerblend.glsl), its clip and
+	//its autoplay run on
+	layer_off(row) {
+		if(layer_controls[row].bypass.value())
+			return true;
+		if(layer_controls[row].solo.value())
+			return false;
+		for(i = 0; i < layer_controls.size(); i++) {
+			if(layer_controls[i].solo && layer_controls[i].solo.value())
+				return true;
+		}
+		return false;
+	}
+
+	update_layers_off() {
+		for(i = 0; i < layer_controls.size(); i++) {
+			ctrls = layer_controls[i];
+			if(!ctrls.layer_item || !ctrls.bypass)
+				continue;
+			off = layer_off(i);
+			ctrls.off_cover.visible(off);
+			ctrls.layer_item.dispatch("set_uniform", [name = "LAYER_OFF", value = off ? 1 : 0, index = 0]);
+		}
+	}
+
+	//The row between In and Out: the fade time of every layer at one click, and the brightness of the whole set
+	build_set_bar() {
+		set_bar = cnt_area.widget().anchor_left(60).anchor_right(70).anchor_bottom(0).fixed_height(25);
+		set_bar.label("Fade, all layers").anchor_left(6).anchor_top(0).fixed_width(100).fixed_height(25).font_size(14);
+		x = 110;
+		for(i = 0; i < FADE_PRESETS.size(); i++) {
+			time = FADE_PRESETS[i];
+			btn = set_bar.controlbutton("FADE " + time, "set_fade").anchor_left(x).anchor_top(2).fixed_width(50).fixed_height(21).hide_config_menu().push(1);
+			btn.undoable(false);
+			btn.get_button().caption(time == 0 ? "Cut" : (time == 0.5 ? "½ s" : std.string(std.int(time)) + " s")).latched_style("selection")
+				.tooltip((time == 0 ? "Every [[layer]] changes its [[clip|clips]] with a hard cut" : "Every [[layer]] fades to a new [[clip]] in this time") + "\n[[wiki:Clipview#the-whole-set]]");
+			btn.callback([this, time](v){ this.fade_step(time); });
+			fade_btns.push_back([btn = btn, time = time]);
+			x += 52;
+		}
+		fades_end = x;
+		set_master = set_bar.controlslider("SET MASTER", "set_ctrls").caption("Set master").anchor_right(0).anchor_top(1).fixed_width(230).fixed_height(23)
+			.tooltip("Brightness of the whole [[clipview|Clipview]], over the Master of each [[layer]]\n[[wiki:Clipview#the-whole-set]]").value(1.0);
+		set_master.callback([this](v){ this.apply_set_master(); });
+	}
+
+	//One fade time for every layer, as one step of the undo history: the layers can have had different ones
+	fade_step(time) {
+		if(load_in_progress)
+			return;
+		old = [];
+		new_times = [];
+		changed = false;
+		for(i = 0; i < layer_controls.size(); i++) {
+			was = layer_controls[i].transition ? layer_controls[i].transition.value() : 0.0;
+			old.push_back(was);
+			new_times.push_back(time);
+			if(math.abs(was - time) > 0.001)
+				changed = true;
+		}
+		if(!changed)
+			return;
+		set_fades(new_times);
+		env = std.global("engine").env;
+		id = uid;
+		if(std.is_function(env.edit_step))
+			env.edit_step("Fade, all layers", [id, old](){ clip_view_do(id, [old](view){ view.set_fades(old); }); }, [id, new_times](){ clip_view_do(id, [new_times](view){ view.set_fades(new_times); }); });
+	}
+
+	set_fades(times) {
+		for(i = 0; i < layer_controls.size() && i < times.size(); i++) {
+			if(layer_controls[i].transition)
+				layer_controls[i].transition.value(times[i]);
+		}
+	}
+
+	//Every frame: the button of the time that every layer has is lit, and the Set master takes the room that is left
+	refresh_set_bar() {
+		room = std.int(set_bar.size().x) - fades_end - 6;
+		wide = room < 230 ? (room > 90 ? room : 90) : 230;
+		if(std.int(set_master.fixed_width()) != wide)
+			set_master.fixed_width(wide);
+
+		if(layer_controls.size() == 0 || !layer_controls[0].transition)
+			return;
+		same = layer_controls[0].transition.value();
+		for(i = 1; i < layer_controls.size(); i++) {
+			if(layer_controls[i].transition && math.abs(layer_controls[i].transition.value() - same) > 0.01)
+				same = -1.0;
+		}
+		for(i = 0; i < fade_btns.size(); i++) {
+			on = math.abs(fade_btns[i].time - same) < 0.02;
+			btn = fade_btns[i].btn;
+			if((btn.value() ? true : false) != on)
+				btn.value(on ? 1 : 0, false);
+		}
+	}
+
+	apply_set_master() {
+		if(composition_shader)
+			composition_shader.dispatch("set_uniform", [name = "DIM", value = 1.0 - set_master.value(), index = 0]);
+	}
+
+	//No clip of the row is live any more: the running one, the one fading in and the queued one stop. Autoplay stays as
+	//it is (the Stop button turns it off itself)
+	stop_layer(row) {
+		if(row < 0 || row >= layer_controls.size() || row >= active_cells.size())
+			return;
+		ctrls = layer_controls[row];
+		cur_cell = active_cells[row];
+		cur_transit = ctrls.transit_b;
+		
+		active_cells[row] = None;
+		//A clip with Trigger Hold that is let go afterwards does not bring back the clip that was stopped (2026-12-06)
+		ctrls.last_active_cell = None;
+		
+		if(ctrls.transit_b)
+			ctrls.transit_b.outline(false);
+		ctrls.transit_b = None;
+		
+		if(ctrls.transit_c)
+			ctrls.transit_c.outline(false);
+		ctrls.transit_c = None;
+		ctrls.transition_time = 0.0;
+		
+		if(cur_cell)
+			cur_cell.attr.set_active(false);
+		if(cur_transit)
+			cur_transit.attr.set_active(false);
+		
+		link_shaders();
+	}
+
 	link_shaders() {
+		update_layers_off();
 		
 		if(load_in_progress || set_size_in_progress)
 			return;
@@ -431,6 +715,26 @@ class clipview
 		return None;
 	}
 
+	//The BLEND control of the shader of a layer now. Loading a project makes the items of the stack again: the control
+	//found when the layer was made is gone then, and the list in the layer cell changed nothing (2026-12-24)
+	layer_blend(row) {
+		ctrls = layer_controls[row];
+		found = None;
+		try {
+			if(ctrls.shader_blend) {
+				ctrls.shader_blend.value();
+				found = ctrls.shader_blend;
+			}
+		}
+		catch(e) {}
+		if(!found && std.millis_steady() >= ctrls.blend_retry) {
+			ctrls.blend_retry = std.millis_steady() + 500;
+			found = layer_uniform_control(ctrls.layer_item, "BLEND");
+			ctrls.shader_blend = found;
+		}
+		return found;
+	}
+
 	add_layer_shader(row) {
 		if(grid.get_header_left_item(row))
 			return;
@@ -459,21 +763,40 @@ class clipview
 		shader_blend = layer_uniform_control(layer, "BLEND");
 		blend_ctrl = None;
 		if(shader_blend) {
+			//A new layer adds its picture to the layers below. With No Blend, as it was, an overlay hid the background
+			//(2026-12-25). A project that is loaded has its own value
+			shader_blend.value(LAYER_BLEND_ADD);
 			cell.attr.shader_view.anchor_top(20);
 			blend_ctrl = cell.controlcombo("BLEND", "layer_ctrls_"+row).items(shader_blend.items())
 				.tooltip("How this [[layer]] is laid over the layers below it\n[[wiki:Clipview#layers]]")
 				.anchor_left(0).anchor_top(0).anchor_right(0.5, "percent").fixed_height(18);
 			blend_ctrl.value(shader_blend.value(), false);
-			blend_ctrl.callback([shader_blend](v){
+			blend_ctrl.callback([this, row](v){
 				//The layer shader can be gone first (the view is freed, a project loads): nothing to set then
 				try {
-					if(shader_blend.value() != v)
-						shader_blend.value(v);
+					target = layer_blend(row);
+					if(target && target.value() != v)
+						target.value(v);
 				}
 				catch(e) {}
 			});
 		}
 		
+		//Solo and Bypass left of the picture (2026-12-24). They play the show as the autoplay buttons do: no steps of the undo
+		//history, saved with the project, MIDI like every control
+		cell.attr.shader_view.anchor_left(LAYER_SWITCH_W + 2);
+		solo_btn = cell.controlbutton("SOLO", "layer_ctrls_"+row).anchor_left(0).anchor_top(20).fixed_width(LAYER_SWITCH_W).fixed_height(27).hide_config_menu().push(1);
+		bypass_btn = cell.controlbutton("BYPASS", "layer_ctrls_"+row).anchor_left(0).anchor_top(48).fixed_width(LAYER_SWITCH_W).fixed_height(27).hide_config_menu().push(1);
+		solo_btn.undoable(false);
+		bypass_btn.undoable(false);
+		solo_btn.get_button().caption("S").latched_style("cue").tooltip("Solo: only this [[layer]] is seen, and others with Solo on. The rest keeps running\n[[wiki:Clipview#solo-and-bypass]]");
+		bypass_btn.get_button().caption("B").latched_style("cue").tooltip("Bypass: this [[layer]] is not seen, what is below it shows through. Its [[clip]] keeps running\n[[wiki:Clipview#solo-and-bypass]]");
+		solo_btn.callback([this](v){ this.update_layers_off(); });
+		bypass_btn.callback([this](v){ this.update_layers_off(); });
+		//Over the picture of a layer that is not seen
+		off_cover = cell.widget_solid().background_color(eigen.vec4f(0.04, 0.04, 0.045, 1)).anchor_left(LAYER_SWITCH_W + 2).anchor_top(20).anchor_right(0.5, "percent").anchor_bottom(25).visible(false);
+		off_cover.label("Off").alignment("center").anchor(0).font_size(14);
+
 		points = trans_ctrl.envelope().points();
 		points.insert(1,[1,0.0,0.5]);
 		trans_ctrl.envelope().points(points);
@@ -501,58 +824,38 @@ class clipview
 
 		cell.attr.stop_btn = stop_btn;
 		
-		autoplay_backward.callback([autoplay_random, autoplay_forward](v) {
+		autoplay_backward.callback([this, autoplay_random, autoplay_forward, row](v) {
 			if(!v)
 				return;
+			this.autoplay_started(row);
 			autoplay_random.value(0, false);
 			autoplay_forward.value(0, false);
 		});
 		autoplay_random.callback([this, autoplay_backward, autoplay_forward, row](v) {
 			if(!v)
 				return;
+			this.autoplay_started(row);
 			autoplay_backward.value(0, false);
 			autoplay_forward.value(0, false);
 			this.layer_controls[row].autoplay_list = [];
 		});
-		autoplay_forward.callback([autoplay_random, autoplay_backward](v) {
+		autoplay_forward.callback([this, autoplay_random, autoplay_backward, row](v) {
 			if(!v)
 				return;
+			this.autoplay_started(row);
 			autoplay_random.value(0, false);
 			autoplay_backward.value(0, false);
 		});
 		
+		//No clip live: the first clip of the row is next, not the second (#374)
 		autoplay_next.callback([this, row](v){
-			if(!v)
-				return;
-			//No clip live: the first clip of the row is next, not the second (#374)
-			cur_col = this.active_cells[row] ? this.active_cells[row].col() : -1;
-			for(i = cur_col+1; i < this.grid.cols(); i++)
-				if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-					trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-					trigger(true);
-					has_trigger = true;
-					return;
-			for(i = 0; i < this.grid.cols(); i++)
-				if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-					trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-					trigger(true);
-					return;
+			if(v)
+				this.play_neighbour(row, 1);
 		});
 		
 		autoplay_prev.callback([this, row](v){
-			if(!v)
-				return;
-			cur_col = this.active_cells[row] ? this.active_cells[row].col() : 0;
-			for(i = cur_col-1; i >= 0; i--)
-				if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-					trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-					trigger(true);
-					return;
-			for(i = this.grid.cols()-1; i >= 0; i--)
-				if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-					trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-					trigger(true);
-					return;
+			if(v)
+				this.play_neighbour(row, -1);
 		});
 		
 		stop_btn.callback([this, row, autoplay_forward, autoplay_backward, autoplay_random](v){
@@ -563,25 +866,7 @@ class clipview
 			autoplay_backward.value(0);
 			autoplay_random.value(0);
 			
-			cur_cell = this.active_cells[row];
-			cur_transit = this.layer_controls[row].transit_b;
-			
-			this.active_cells[row] = None;
-			
-			if(this.layer_controls[row].transit_b)
-				this.layer_controls[row].transit_b.outline(false);
-			this.layer_controls[row].transit_b = None;
-			
-			if(this.layer_controls[row].transit_c)
-				this.layer_controls[row].transit_c.outline(false);
-			this.layer_controls[row].transit_c = None;
-			
-			if(cur_cell)
-				cur_cell.attr.set_active(false);
-			if(cur_transit)
-				cur_transit.attr.set_active(false);
-			
-			this.link_shaders();
+			this.stop_layer(row);
 		});
 		
 		settings_area = layer.dispatch("get_settings_area", "Layer Settings").content().layout(nanogui.layout_vertical());
@@ -617,6 +902,10 @@ class clipview
 			map_to_clip_macros = map_to_clip_macros,
 			blend = blend_ctrl,
 			shader_blend = shader_blend,
+			blend_retry = 0,
+			solo = solo_btn,
+			bypass = bypass_btn,
+			off_cover = off_cover,
 		];
 		
 		for(i = 0; i < 8; i++) {
@@ -665,8 +954,24 @@ class clipview
 			else
 				layer_macros.macro_cell = None;
 			
-			//Simple case
+			//Simple case: a hard cut. It also ends a transition that runs on this layer, and drops the clip queued
+			//after it: before 2026-12-06 the transition ran on and replaced the clip of the cut when it was done
 			if(transition_value == 0) {
+				fading = ctrls.transit_b;
+				queued = ctrls.transit_c;
+				ctrls.transit_b = None;
+				ctrls.transit_c = None;
+				ctrls.transition_time = 0.0;
+				if(queued && queued != cell)
+					queued.outline(false);
+				if(fading && fading != cell)
+					fading.attr.set_active(false);
+				if(fading)
+					ctrls.layer_item.dispatch("set_input", [
+						name = "iChannel2",
+						value = None,
+						index = 0,
+					]);
 				if(this.active_cells[row] && this.active_cells[row] != cell)
 					active_cell = this.active_cells[row];
 					this.active_cells[row] = None;
@@ -754,7 +1059,7 @@ class clipview
 		});
 		
 		master_ctrl.value(1.0);
-		mix_ctrl.value(0.5);
+		mix_ctrl.value(1.0); //the whole picture is added (with No Blend it had no effect)
 		
 		layer_name.value("Layer "+(row+1));
 		
@@ -778,10 +1083,11 @@ class clipview
 				ctrls = this.layer_controls[row]; //Dont lambda capture it to avoid cyclic refs, and other weird things
 
 				//The blend mode was changed in the layer shader (its Controls, a MIDI mapping, a project load)
-				if(ctrls.blend && ctrls.shader_blend) {
+				if(ctrls.blend) {
 					try {
-						if(ctrls.blend.value() != ctrls.shader_blend.value())
-							ctrls.blend.value(ctrls.shader_blend.value(), false);
+						source = layer_blend(row);
+						if(source && ctrls.blend.value() != source.value())
+							ctrls.blend.value(source.value(), false);
 					}
 					catch(e) {}
 				}
@@ -845,51 +1151,35 @@ class clipview
 						cur_col = this.active_cells[row] ? this.active_cells[row].col() : -1;
 						
 						if(autoplay_forward.value())
-							has_trigger = false;
-							for(i = cur_col+1; i < this.grid.cols(); i++)
-								if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-									trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-									trigger(true);
-									has_trigger = true;
-									break;
-							if(!has_trigger)
-								for(i = 0; i < this.grid.cols(); i++)
-									if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-										trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-										trigger(true);
-										break;
+							this.play_neighbour(row, 1);
 						else if(autoplay_backward.value())
-							has_trigger = false;
-							for(i = cur_col-1; i >= 0; i--)
-								if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-									trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-									trigger(true);
-									has_trigger = true;
-									break;
-							if(!has_trigger)
-								for(i = this.grid.cols()-1; i >= 0; i--)
-									if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-										trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-										trigger(true);
-										break;
+							this.play_neighbour(row, -1);
 						else if(autoplay_random.value())
-							if(!ctrls.autoplay_list)
-								full_list = [];
-								rnd_list = [];
-								for(i = 0; i < grid.cols(); i++)
-									full_list.push_back(i);
-								for(full_list.size())
-									rnd_index = math.random_int(0, full_list.size()-1);
-									rnd_list.push_back(full_list[rnd_index]);
-									full_list.erase(rnd_index);
-								ctrls.autoplay_list = rnd_list;
-							for(ctrls.autoplay_list.size())
-								i = ctrls.autoplay_list[0];
-								ctrls.autoplay_list.erase(0);
-								if(grid.get_item_at(row, i) && !grid.get_item_at(row, i).attr.autoplay_exclude.value() && grid.get_item_at(row, i).attr.trigger_mode.value() == 0)
-									trigger = grid.get_item_at(row, i).attr.trigger_btn.callback();
-									trigger(true);
-									break;
+							//Every column once in a random order, then a new order. Not the clip that plays: drawn again it
+							//did nothing and played a second Duration; at the end of an order a new one is drawn right away
+							//(2026-12-06)
+							has_trigger = false;
+							for(attempt = 0; attempt < 2 && !has_trigger; attempt++) {
+								if(!ctrls.autoplay_list)
+									full_list = [];
+									rnd_list = [];
+									for(i = 0; i < grid.cols(); i++)
+										full_list.push_back(i);
+									for(full_list.size())
+										rnd_index = math.random_int(0, full_list.size()-1);
+										rnd_list.push_back(full_list[rnd_index]);
+										full_list.erase(rnd_index);
+									ctrls.autoplay_list = rnd_list;
+								for(ctrls.autoplay_list.size())
+									i = ctrls.autoplay_list[0];
+									ctrls.autoplay_list.erase(0);
+									if(i == cur_col)
+										continue;
+									if(this.play_auto(row, i)) {
+										has_trigger = true;
+										break;
+									}
+							}
 					}
 				}
 				
@@ -1041,7 +1331,14 @@ class clipview
 		items[item_guid] = composition_shader;
 		composition_shader.dispatch("get_default_input").visible(false);
 		
+		apply_set_master();
+		
 		composition_shader.dispatch("set_render_callback", [this](){
+			this.refresh_set_bar();
+			if(!std.is_none(this.loaded_master) && !this.load_in_progress && !std.global("engine").load_in_progress) {
+				this.set_master.value(this.loaded_master);
+				this.loaded_master = None;
+			}
 			if(this.reset_active_state)
 				this.reset_active_state--;
 				//Every clip, as save_state() goes over them: also one that shares its cell with another clip, which
@@ -1074,6 +1371,9 @@ class clipview
 	//when its own asset no longer exists, so its saved entries are not lost (#202). fill(clip): makes the first entry of
 	//the stack instead of a new generator of path (a generator moved or copied from a Patchview, #348), true when it did
 	add_generator(path, row, col, guid = "", auto_select_preview = true, from_state = false, fill = None) {
+		//Live: no clip is selected, also not a new one (MCP add_item, a CueList)
+		if(col >= 0 && livemode && livemode.pushed())
+			auto_select_preview = false;
 		if(row >= 0 && col >= 0) {
 			new_rows = grid.rows();
 			new_cols = grid.cols();
@@ -1134,7 +1434,9 @@ class clipview
 		}
 		
 		item.window.anchor(0);
-		item.extra_widgets = [cell=cell];
+		clips_made++;
+		made_nr = clips_made;
+		item.extra_widgets = [cell=cell, made_nr=made_nr];
 		item_guid = item.guid;
 		
 		trigger_btn = col >= 0 ? cell.controlbutton("TRIGGER_"+item_guid).hold(true).anchor(0).anchor_bottom(20).transparent(1) : None;
@@ -1158,6 +1460,8 @@ class clipview
 		}
 		cell.attr.trigger_btn = trigger_btn;
 		cell.attr.hidden_label = hidden_label;
+		if(trigger_btn && livemode && livemode.pushed())
+			apply_live_cell(cell, true);
 		
 		item.dispatch("on_items_changed", [this, shader_view, name_view, cell, cell_draw, item](stackview) {
 			
@@ -1205,7 +1509,11 @@ class clipview
 		
 		this.items[item_guid] = item;
 		
-		item.on_close = [this, item_guid, cell, row, col]() {
+		item.on_close = [this, item_guid, made_nr, cell, row, col]() {
+			//Closed already. Undo, redo and a move make a clip again under the same guid: a second close of the old one
+			//would free the new one and leave its freed cell in the view (2026-12-24)
+			if(!this.items.has(item_guid) || this.items[item_guid].extra_widgets.made_nr != made_nr)
+				return;
 			
 			if(this.on_change_callback) {
 				this.on_change_callback(None, row, col);
@@ -1238,12 +1546,10 @@ class clipview
 			if(linked)
 				this.link_shaders(); //the rows take the pictures that are still there (#574)
 			
-			if(this.items.has(item_guid)) {
-				item = this.items[item_guid];
-				std.free(item);
-				std.free(cell);
-				this.items.erase(item_guid);
-			}
+			item = this.items[item_guid];
+			std.free(item);
+			std.free(cell);
+			this.items.erase(item_guid);
 		};
 		
 		//Fix trigger and preview "active" dispatch mess!!! add helper functions to get current row cell, aswell as item from cell etc...
@@ -1258,9 +1564,16 @@ class clipview
 				layer_ctrls.last_autoplay_time = t;
 				
 				if(!v) {
-					if(cell.attr.trigger_mode.value() == 1 && layer_ctrls.last_active_cell) {
-						layer_ctrls.start_transition(layer_ctrls.last_active_cell, layer_ctrls.last_active_cell.attr.item);						
-					}						
+					//A clip with Trigger Hold is let go: the last Normal clip of the layer comes back. With none (none
+					//was started, it was deleted, or the layer was stopped since) the layer stops, if this clip still
+					//plays there: before 2026-12-06 it stayed live for good, and a Stop was undone by the release
+					if(cell.attr.trigger_mode.value() == 1) {
+						last = layer_ctrls.last_active_cell;
+						if(last && last != cell && last.attr.item)
+							layer_ctrls.start_transition(last, last.attr.item);
+						else if(this.active_cells[row] == cell || layer_ctrls.transit_b == cell || layer_ctrls.transit_c == cell)
+							this.stop_layer(row);
+					}
 					
 					return;
 				}	
@@ -1294,6 +1607,10 @@ class clipview
 					this.active_preview = None;
 			}
 			
+			//The tag shows it, also when no click did this: a drop onto the clip that was selected already took its light
+			//away above, and the next click on it closed the panel instead of opening it
+			if((preview_btn.pushed() ? true : false) != (v ? true : false))
+				preview_btn.pushed(v ? true : false);
 			item.dispatch("clip_preview", preview_btn.pushed());
 		};
 
@@ -1303,6 +1620,16 @@ class clipview
 				return true;
 			return preview_btn.keyboard_default(key, scancode, action, mods);
 		});
+
+		//A right click on the clip (its picture or its name tag): its menu. Without it the click went nowhere
+		preview_btn.on_context_menu([this, cell, preview_btn](pos){
+			this.open_clip_menu(cell, preview_btn, pos);
+		});
+		if(trigger_btn) {
+			trigger_btn.get_button().on_context_menu([this, cell, trigger_btn](pos){ //the button in the control is what is under the cursor
+				this.open_clip_menu(cell, trigger_btn, pos);
+			});
+		}
 
 		preview_btn.on_change([cell, item, col](v){
 			cell.attr.select_preview(v);
@@ -1502,6 +1829,9 @@ class clipview
 			}
 		}
 	
+		//A clip that plays goes on playing in its new cell, unless another one plays in that layer: before 2026-12-24 it
+		//stopped, and tidying up the grid during a show turned the picture black
+		was_live = !copy && plays(payload.cell);
 		if(!copy)
 			payload.item.on_close();
 	
@@ -1516,6 +1846,24 @@ class clipview
 			return;
 		item.load_state(state);
 		item.node.deserialize_json(node_state, true);
+		if(was_live && !active_cells[row] && !layer_controls[row].transit_b) {
+			cell = grid.get_item_at(row, col);
+			active_cells[row] = cell;
+			layer_controls[row].last_active_cell = cell;
+			cell.attr.set_active(true);
+		}
+	}
+
+	//The clip of the cell is the running one of its row, in this Clipview or in another one
+	plays(cell) {
+		views = std.global("engine").env.clip_views;
+		for(v = 0; views && v < views.size(); v++) {
+			for(r = 0; r < views[v].active_cells.size(); r++) {
+				if(views[v].active_cells[r] && views[v].active_cells[r] == cell)
+					return true;
+			}
+		}
+		return false;
 	}
 
 	// =========================================================================
@@ -1678,6 +2026,183 @@ class clipview
 		if(!cell || cell.col() < 0)
 			return false;
 		return delete_clip(cell.row(), cell.col());
+	}
+
+	// =========================================================================
+	// Right click on a clip or a layer
+	// =========================================================================
+
+	clip_menu_item(caption, icon, action, checked = false) {
+		entry = clip_menu_btn.popup().content().button(caption).alignment("left").anchor_left(0).anchor_right(0).fixed_height(28);
+		entry.icon(nanogui.icon(checked ? "check" : icon));
+		btn = clip_menu_btn;
+		entry.on_click([btn, action](){
+			btn.close();
+			action();
+		});
+		return entry;
+	}
+
+	//cell: a clip, or the head of a layer (column -1). pos: where the click was in the widget from
+	open_clip_menu(cell, from, pos) {
+		if(livemode.pushed() || clip_menu_btn.pushed() || !cell || !cell.attr.item)
+			return;
+		col = cell.col();
+		row = col < 0 ? cell.attr.row : cell.row(); //the head of a layer has no row of the grid
+		clip_menu_btn.popup().content().clear_children();
+
+		if(col < 0) {
+			clip_menu_item("Stop the layer", "stop", [this, row](){ this.press_stop(row); });
+			clip_menu_item("Rename…", "pen", [this, cell](){ this.rename_clip(cell, "Rename the layer"); });
+			clip_menu_item("Delete all clips of the layer", "trash", [this, row](){ this.clear_layer(row); }).danger("hover");
+		}
+		else {
+			running = active_cells[row] == cell || layer_controls[row].transit_b == cell;
+			if(running)
+				clip_menu_item("Stop", "stop", [this, row](){ this.press_stop(row); });
+			else {
+				clip_menu_item("Start", "play", [this, cell](){
+					this.layer_controls[cell.row()].start_transition(cell, cell.attr.item);
+				});
+			}
+			clip_menu_item("Rename…", "pen", [this, cell](){ this.rename_clip(cell, "Rename the clip"); });
+			clip_menu_item("Duplicate", "clone", [this, cell](){ this.duplicate_clip(cell); })
+				.tooltip("A copy in the next empty cell to the right");
+			hold = cell.attr.trigger_mode.value() == 1;
+			clip_menu_item("Plays while held", "arrow_down", [this, cell, hold](){ this.set_by_menu("Clip plays while held", cell.attr.trigger_mode, hold ? 0 : 1); }, hold)
+				.tooltip("On: the [[clip]] plays while you hold its picture, then the one before comes back. Off: a click starts it\n[[wiki:Clipview#clip-settings]]");
+			skip = cell.attr.autoplay_exclude.value() ? true : false;
+			clip_menu_item("Skipped by autoplay", "forward", [this, cell, skip](){ this.set_by_menu("Clip skipped by autoplay", cell.attr.autoplay_exclude, skip ? 0 : 1); }, skip)
+				.tooltip("[[autoplay|Autoplay]], Previous and Next go past this [[clip]]");
+			clip_menu_item("Delete", "trash", [this, row, col](){ this.delete_clip(row, col); }).danger("hover").tooltip("Deletes the clip with everything stacked on it (Delete). Ctrl+Z brings it back");
+		}
+
+		show_clip_menu(from, pos);
+	}
+
+	show_clip_menu(from, pos) {
+		place = from.absolute_position() - cnt_area.absolute_position();
+		//2 px beside the cursor: a second right click at the same spot would hit this button
+		clip_menu_btn.anchor_left(place.x + pos.x - 2).anchor_top(place.y + pos.y - 2);
+		clip_menu_btn.pushed(true);
+	}
+
+	column_name(col) {
+		name = col < column_names.size() ? column_names[col] : "";
+		return name != "" ? name : "Column " + (col + 1);
+	}
+
+	//The menu of a right click on the button of a column
+	open_column_menu(col, from, pos) {
+		if(livemode.pushed() || clip_menu_btn.pushed())
+			return;
+		clip_menu_btn.popup().content().clear_children();
+		clip_menu_item("Rename…", "pen", [this, col](){ this.rename_column(col); });
+		if(col < column_names.size() && column_names[col] != "")
+			clip_menu_item("Back to Column " + (col + 1), "undo", [this, col](){ this.name_column_step(col, ""); });
+		show_clip_menu(from, pos);
+	}
+
+	rename_column(col) {
+		old = column_name(col);
+		res = grid.screen().modal_form([[id = "name", label = "Name", type = "text", value = old, placeholder = "Intro, Drop, ..."]], "Rename the column", "Rename", "Cancel");
+		if(res.choice != "submit")
+			return;
+		name = std.string(res.values.name ?? "").trim();
+		if(name != old)
+			name_column_step(col, name);
+	}
+
+	//As a step of the undo history. The history keeps the uid, not the view: the view can be gone when it runs
+	name_column_step(col, name) {
+		old = col < column_names.size() ? column_names[col] : "";
+		name_column(col, name);
+		env = std.global("engine").env;
+		id = uid;
+		if(std.is_function(env.edit_step))
+			env.edit_step("Rename column", [id, col, old](){ clip_view_do(id, [col, old](view){ view.name_column(col, old); }); }, [id, col, name](){ clip_view_do(id, [col, name](view){ view.name_column(col, name); }); });
+	}
+
+	name_column(col, name) {
+		for(column_names.size() <= col)
+			column_names.push_back("");
+		column_names[col] = name;
+		caption_column(col);
+	}
+
+	caption_column(col) {
+		head = grid.get_header_top_item(col);
+		if(head)
+			head.children(0).caption(column_name(col));
+	}
+
+	//What a click on the Stop button of the layer does: autoplay goes off, too
+	press_stop(row) {
+		layer_controls[row].stop_btn.value(1);
+		layer_controls[row].stop_btn.value(0);
+	}
+
+	rename_clip(cell, title) {
+		old = std.string(cell.attr.layer_name.value());
+		res = grid.screen().modal_form([[id = "name", label = "Name", type = "text", value = old, placeholder = old]], title, "Rename", "Cancel");
+		if(res.choice != "submit")
+			return;
+		name = std.string(res.values.name ?? "").trim();
+		if(name != "")
+			set_by_menu("Rename", cell.attr.layer_name, name);
+	}
+
+	//A value the user chose in the menu, with a step of the undo history
+	set_by_menu(name, ctrl, value) {
+		env = std.global("engine").env;
+		if(std.is_function(env.value_step))
+			env.value_step(name, ctrl, value);
+		else
+			ctrl.value(value);
+	}
+
+	//The user turned autoplay on (not a project that loads). A layer without a live clip starts one right away and not
+	//after a whole Duration; and autoplay counts the beats of the timeline, so with the timeline stopped nothing changes
+	autoplay_started(row) {
+		if(std.global("engine").load_in_progress || row >= layer_controls.size())
+			return;
+		if(!active_cells[row] && !layer_controls[row].transit_b)
+			layer_controls[row].last_autoplay_time = -1000000000.0;
+		timeline = std.global("timeline");
+		if(timeline && !timeline.play_btn.value())
+			std.warn("Autoplay waits for the timeline: press Play (Space)");
+	}
+
+	//A copy of the clip in the next empty cell to the right (the grid grows when there is none)
+	duplicate_clip(cell) {
+		row = cell.row();
+		to = cell.col() + 1;
+		for(to < grid.cols() && grid.get_item_at(row, to))
+			to++;
+		payload = [cell = cell, item = cell.attr.item];
+		this.clip_step("Duplicate clip", [[view = this, row = row, col = to]], [this, payload, row, to](){
+			this.drop_clip(payload, row, to, true);
+		});
+	}
+
+	//Every clip of the row goes, as one step of the undo history
+	clear_layer(row) {
+		cells = [];
+		for(c = 0; c < grid.cols(); c++) {
+			cell = grid.get_item_at(row, c);
+			if(cell && cell.attr.item)
+				cells.push_back([view = this, row = row, col = c]);
+		}
+		if(cells.size() == 0)
+			return;
+		this.clip_step("Delete the clips of a layer", cells, [this, cells](){
+			for(i = 0; i < cells.size(); i++) {
+				cell = this.grid.get_item_at(cells[i].row, cells[i].col);
+				if(cell && cell.attr.item)
+					cell.attr.item.on_close();
+			}
+			this.link_shaders_lazy = true;
+		});
 	}
 
 	//Deletes the clip in the cell row, col with its whole stack, as one step of the undo history (#374)
@@ -1900,7 +2425,8 @@ class clipview
 		item = None;
 		if(cell)
 			item = cell.attr.item.dispatch("add_generator", path);
-			cell.attr.select_preview(true);
+			if(!livemode.pushed())
+				cell.attr.select_preview(true);
 			if(on_change_callback)
 				on_change_callback(item, row, col);
 		else
@@ -1924,6 +2450,18 @@ class clipview
 		states.cell_size_y = this.grid.cell_size().y;
 		grid_spacing = this.grid.spacing();
 		states.spacing = [x=grid_spacing.x, y=grid_spacing.y];
+
+		//The clip that runs in each row (its column, -1: none), one that is fading in counts as running: a show that was
+		//saved while it played, and above all one that comes back from the autosave after a crash, opened black (2026-12-24)
+		states.column_names = column_names.copy();
+		states.set_master = set_master.value();
+		states.live = [];
+		for(i = 0; i < grid.rows(); i++) {
+			cell = i < active_cells.size() ? active_cells[i] : None;
+			if(i < layer_controls.size() && layer_controls[i].transit_b)
+				cell = layer_controls[i].transit_b;
+			states.live.push_back(cell ? cell.col() : -1);
+		}
 		
 		for(i = 0; i < this.items.size(); i++) {
 			item = this.items[i];
@@ -1996,6 +2534,10 @@ class clipview
 		
 		add_composition_shader();
 		
+		column_names = states.has("column_names") && states.column_names ? states.column_names.copy() : [];
+		//A project from before the Set master names no value for it, and a control that a project does not name is loaded
+		//as 0: the picture was black. So the state has it, and it is set when the controls are loaded
+		loaded_master = states.has("set_master") ? states.set_master : 1.0;
 		set_size(states.rows, states.cols);
 		
 		managed load_threads = [];
@@ -2039,15 +2581,31 @@ class clipview
 		
 		reset_active_state = 2; //Reset for 10 frames, hacky but might work
 		
-		if(states.livemode) {
-			livemode.pushed(true);
-			cb = livemode.on_change();
-			cb(states.livemode);
-		}
+		//Off too: a state without Live (a preset) loaded into a Clipview with Live on left the button on, the grid
+		//locked and the new clips with name tags (2026-12-06)
+		live = (states.livemode ?? false) ? true : false;
+		livemode.pushed(live);
+		apply_live(live);
 		
 		//Call this again because the render_callback in the stackviews will be overwritten by load_state
 		set_size(states.rows, states.cols);
 		
+		//The heads of the columns stay when a state is loaded
+		for(col = 0; col < grid.cols(); col++)
+			caption_column(col);
+		
+		//What ran when it was saved runs again. (Projects of before have no list: nothing runs, as it was)
+		if(states.has("live") && states.live) {
+			for(row = 0; row < states.live.size() && row < active_cells.size(); row++) {
+				col = std.int(states.live[row]);
+				cell = col >= 0 ? grid.get_item_at(row, col) : None;
+				if(!cell || active_cells[row])
+					continue;
+				active_cells[row] = cell;
+				cell.attr.set_active(true);
+			}
+		}
+
 		load_in_progress = false;
 		link_shaders_lazy = true;
 	}
@@ -2063,4 +2621,14 @@ class clipview
 
 	load_in_progress = false;
 	set_size_in_progress = false;
+}
+
+//For the undo history, which keeps the uid and not the view (it can be gone): action(view) of the Clipview with this
+//uid, when it is still there
+clip_view_do(id, action) {
+	views = std.global("engine").env.clip_views;
+	for(i = 0; views && i < views.size(); i++) {
+		if(views[i].uid == id)
+			action(views[i]);
+	}
 }

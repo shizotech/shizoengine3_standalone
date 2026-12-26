@@ -1,5 +1,6 @@
 // The web remote of VibeVJ (#359): pairing, the transport, the clips, the pages of controls (with an edit mode) and the
-// live preview. Talks to engine/webremote/webremote.shio: POST /api/pair, GET /api/state, GET /api/events (Server-Sent
+// live preview. The clips are tiles with their pictures (GET /api/clips), the layer masters stand below them on a phone
+// and at the right on a wide screen. Talks to engine/webremote/webremote.shio: POST /api/pair, GET /api/state, GET /api/events (Server-Sent
 // Events), POST /api/set, POST /api/action, GET /api/controls, POST /api/edit, GET /api/preview. Values from VibeVJ
 // move the faders, except the ones a finger holds.
 'use strict';
@@ -116,6 +117,7 @@
 		});
 		events.addEventListener('error', () => {
 			setLink(false);
+			picsSeen = {}; // VibeVJ may have been started again: its numbers begin at 1
 			// Closed for good (not paired any more, the remote was switched off): ask once, then again later
 			if (events.readyState === EventSource.CLOSED) {
 				events = null;
@@ -440,6 +442,8 @@
 
 	const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M7 4.5v15l13-7.5z"/></svg>';
 	const ICON_STOP = '<svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>';
+	const ICON_CLIPS = '<svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg>';
+	const ICON_PAGE = '<svg viewBox="0 0 24 24"><path d="M5 3h2v8h2v4H7v6H5v-6H3v-4h2zM11 3h2v4h2v4h-2v10h-2V11H9V7h2zM17 3h2v10h2v4h-2v4h-2v-4h-2v-4h2z"/></svg>';
 
 	function currentView() {
 		const views = arr(layout && layout.clipviews);
@@ -469,6 +473,7 @@
 		chips.textContent = '';
 		const view = currentView();
 		$('no-clips').hidden = !!view;
+		$('no-clips').textContent = 'No Clipview in this project.';
 		$('grid').textContent = '';
 		$('masters').textContent = '';
 		cells = [];
@@ -487,40 +492,51 @@
 			});
 		}
 		if (!view) return;
+		// VibeVJ always has an empty row and column at the end to drop the next clip on: not on the phone
+		const rows = arr(view.rows);
+		let cols = 0;
+		let used = 0;
+		rows.forEach((row, r) => arr(row.cells).forEach((name, c) => {
+			if (name) {
+				cols = Math.max(cols, c + 1);
+				used = r + 1;
+			}
+		}));
+		$('no-clips').hidden = used > 0;
+		$('no-clips').textContent = 'No clips yet. Drop shaders or videos on the Clipview in VibeVJ.';
+		if (!used) return;
 		const grid = $('grid');
-		const cols = view.cols || 0;
-		grid.style.gridTemplateColumns = '112px repeat(' + cols + ', minmax(88px, 1fr))';
-		const corner = document.createElement('div');
-		corner.className = 'gh corner';
-		grid.append(corner);
+		grid.style.setProperty('--cols', cols);
+		grid.style.setProperty('--rows', used);
+		grid.classList.toggle('few', cols < 3); // wide tiles instead of big square ones
 		for (let c = 0; c < cols; c++) {
 			const h = document.createElement('button');
+			const name = arr(view.heads)[c] || '';
 			h.className = 'btn gh';
 			h.innerHTML = ICON_PLAY;
-			h.append(String(c + 1));
-			h.setAttribute('aria-label', 'Launch column ' + (c + 1));
+			const hn = document.createElement('span');
+			hn.textContent = name || String(c + 1);
+			h.append(hn);
+			h.setAttribute('aria-label', 'Launch ' + (name || 'column ' + (c + 1)));
 			h.addEventListener('click', () => action('column', { view: view.id, col: c }));
-			grid.append(h);
+			const gw = document.createElement('div');
+			gw.className = 'gw';
+			gw.append(h);
+			grid.append(gw);
 		}
-		arr(view.rows).forEach((row, r) => {
-			const lh = document.createElement('div');
-			lh.className = 'lh';
-			const ln = document.createElement('span');
-			ln.className = 'ln';
-			ln.textContent = row.name;
-			const stop = document.createElement('button');
-			stop.className = 'btn';
-			stop.innerHTML = ICON_STOP;
-			stop.setAttribute('aria-label', 'Stop ' + row.name);
-			stop.addEventListener('click', () => action('stop_layer', { view: view.id, row: r }));
-			lh.append(ln, stop);
-			grid.append(lh);
+		rows.slice(0, used).forEach((row, r) => {
 			cells[r] = [];
-			arr(row.cells).forEach((name, c) => {
+			arr(row.cells).slice(0, cols).forEach((name, c) => {
 				const cell = document.createElement('button');
 				cell.className = 'cell' + (name ? '' : ' empty');
-				cell.textContent = name || '·';
+				cell.dataset.row = r;
+				cell.dataset.col = c;
 				if (name) {
+					const cn = document.createElement('span');
+					cn.className = 'cn';
+					cn.textContent = name;
+					cell.append(cn);
+					cell.setAttribute('aria-label', name + ', ' + row.name);
 					cell.addEventListener('click', () => {
 						// at once on the phone too, VibeVJ confirms with the next values
 						cells[r].forEach((x) => x.classList.remove('live'));
@@ -532,21 +548,82 @@
 				}
 				cells[r][c] = cell;
 				grid.append(cell);
+				showPicture(view.id, r, c, name);
 			});
-			// the master of the layer
+			// the master of the layer, its name and its stop button
 			const id = 'm:' + view.id + ':' + r;
-			const m = box({ label: row.name });
-			const val = document.createElement('div');
+			const m = document.createElement('div');
+			m.className = 'master';
+			const ln = document.createElement('span');
+			ln.className = 'ln';
+			ln.textContent = row.name;
+			const val = document.createElement('span');
 			val.className = 'val';
-			const f = fader(id, 0, 1, false, (v) => {
-				val.textContent = Math.round(v * 100) + '%';
-				send(id, v);
-			});
-			m.append(f.el, val);
+			const draw = (v) => { val.textContent = String(Math.round(Number(v) * 100)); };
+			const f = fader(id, 0, 1, false, (v) => { draw(v); send(id, v); });
+			f.el.append(ln, val);
+			const stop = document.createElement('button');
+			stop.className = 'btn lstop';
+			stop.innerHTML = ICON_STOP;
+			stop.setAttribute('aria-label', 'Stop ' + row.name);
+			stop.addEventListener('click', () => action('stop_layer', { view: view.id, row: r }));
+			m.append(f.el, stop);
 			$('masters').append(m);
-			widgets[id] = { set(v) { f.set(v); val.textContent = Math.round(Number(v) * 100) + '%'; } };
+			widgets[id] = { set(v) { f.set(v); draw(v); } };
 		});
+		loadPictures();
 	}
+
+	// ---------------------------------------------------------------- the pictures of the clips
+
+	const pics = {};   // "view:row:col" -> {name (of the clip), src}
+	let picsSeen = {}; // view -> the number of the newest picture this page has
+	let picsLoop = 0;  // the running loop (a new one ends the old)
+	let picsFor = '';  // the view it loads
+
+	function showPicture(view, r, c, name) {
+		const cell = (cells[r] || [])[c];
+		if (!cell || !name) return;
+		const p = pics[view + ':' + r + ':' + c];
+		if (!p || p.name !== name) return; // another clip came into this cell: its picture comes
+		let img = cell.querySelector('img');
+		if (!img) {
+			img = document.createElement('img');
+			img.alt = '';
+			img.draggable = false;
+			cell.prepend(img);
+			cell.classList.add('pic');
+		}
+		img.src = p.src;
+	}
+
+	// The pictures come while the clips are on the screen: the first ones at once, then the ones that changed
+	async function loadPictures() {
+		const view = currentView();
+		const want = view && layout.pictures && tab === 'clips' && !document.hidden && token ? view.id : '';
+		if (want === picsFor) return;
+		picsFor = want;
+		const me = ++picsLoop;
+		while (want && me === picsLoop && token) {
+			const r = await api('api/clips?view=' + encodeURIComponent(want) + '&after=' + (picsSeen[want] || 0));
+			if (me !== picsLoop) return;
+			if (r && r.status === 200 && r.data) {
+				picsSeen[want] = r.data.n;
+				const v = currentView();
+				arr(r.data.pics).forEach((p) => {
+					const row = v && v.id === want ? arr(v.rows)[p[0]] : null;
+					const name = row ? arr(row.cells)[p[1]] : '';
+					if (!name) return;
+					pics[want + ':' + p[0] + ':' + p[1]] = { name, src: 'data:image/jpeg;base64,' + p[2] };
+					showPicture(want, p[0], p[1], name);
+				});
+				await new Promise((ok) => setTimeout(ok, 250));
+			} else if (!r || r.status !== 204) {
+				await new Promise((ok) => setTimeout(ok, 2000));
+			}
+		}
+	}
+	document.addEventListener('visibilitychange', () => { if (layout) loadPictures(); });
 
 	function renderTabs() {
 		const nav = $('tabs');
@@ -555,7 +632,10 @@
 			const t = document.createElement('button');
 			t.className = 'tab' + (tab === key ? ' on' : '');
 			t.dataset.tab = key;
-			t.textContent = name;
+			if (key !== '+') t.innerHTML = key === 'clips' ? ICON_CLIPS : ICON_PAGE;
+			const tn = document.createElement('span');
+			tn.textContent = name;
+			t.append(tn);
 			t.addEventListener('click', () => showTab(key));
 			nav.append(t);
 			return t;
@@ -635,6 +715,7 @@
 		layout = next;
 		widgets = {};
 		if (tab !== 'clips' && !currentPage()) tab = pages().length ? pages()[0].id : 'clips';
+		$('project').textContent = layout.project || 'VibeVJ';
 		renderTabs();
 		renderClips();
 		renderPage();
@@ -697,6 +778,8 @@
 		document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === tab));
 		$('tab-clips').hidden = tab !== 'clips';
 		$('tab-page').hidden = tab === 'clips';
+		$('app').classList.toggle('on-page', tab !== 'clips');
+		if (layout) loadPictures();
 		if (!quiet && layout) {
 			widgets = {};
 			renderClips();
@@ -922,7 +1005,9 @@
 
 	// ---------------------------------------------------------------- the live preview
 
-	let pvOn = store.get('vibevj-remote-preview') === '1';
+	// On a wide screen it has its place at the right: there it is on until the eye switches it off
+	const wide = window.matchMedia('(min-width: 760px)');
+	let pvOn = (store.get('vibevj-remote-preview') || (wide.matches ? '1' : '0')) === '1';
 	let pvSrc = store.get('vibevj-remote-pv-src') || '';
 	let pvLoop = 0;        // the running loop (a new one ends the old)
 	let pvFrame = -1;
@@ -957,6 +1042,7 @@
 	function setPreview(on) {
 		const show = !!on && previewAllowed();
 		$('preview').hidden = !show;
+		$('app').classList.toggle('with-pv', show);
 		$('pv-btn').classList.toggle('on', show);
 		$('pv-btn').setAttribute('aria-pressed', show ? 'true' : 'false');
 		if (show && !document.hidden) {
@@ -1018,16 +1104,23 @@
 
 	// ---------------------------------------------------------------- start
 
-	// Opened from the QR code: the PIN is in the address. It is taken out right away (not kept in the history)
+	// Opened from the QR code or by the L300 app: the PIN is in the address. It is taken out right away (not kept in the
+	// history). A phone that is paired already keeps its token: each pairing is a new entry in VibeVJ, and the oldest of
+	// 16 goes
 	const m = /(?:^#|&)pin=(\d{6})/.exec(location.hash);
 	if (m) {
 		history.replaceState(null, '', location.pathname);
-		pair(m[1]).then((ok) => {
-			if (ok) return;
-			if (token) start(); // paired before: keep that
+		(async () => {
+			const r = token ? await api('api/state') : null;
+			if (r && r.status === 200) {
+				start();
+				return;
+			}
+			$('pair').hidden = false;
+			if (await pair(m[1])) return;
+			if (token) start(); // no answer just now, but paired before: keep that
 			else unpaired($('pair-msg').textContent);
-		});
-		$('pair').hidden = false;
+		})();
 	} else if (token) {
 		start();
 	} else {

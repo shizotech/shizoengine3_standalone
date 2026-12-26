@@ -1,0 +1,259 @@
+//The LEDs of the LED Mappers in space, as the setup of a controller (data/space.shio of the firmware): with it the
+//controller knows where each LED is and its own effects run through the whole setup without VibeVJ.
+//No user interface: tested in _testing/led_controller_link.shio.
+//
+//A group of the LED Mapper is a piece (a flower, a panel), its segments are the parts of it. Groups with the same LEDs
+//share one shape, so the page of the controller can move them, turn them and swap them. A group on the stage stands where
+//the stage has it, the others where they are on the picture, LED_SETUP_PICTURE_WIDTH metres wide.
+//The stage has x to the right, y to the audience and z up; the controller x to the right, y up and z to the audience.
+//
+//Needs engine/patch/ledmap, engine/stage/stage and engine/stage/stage_leds included before it, and led_link.shio.
+
+LED_SETUP_PICTURE_WIDTH = 4.0;
+LED_SETUP_MAX_PIECES = 255;      //led_space.h
+LED_SETUP_MAX_LEDS = 16384;
+
+//--- 3 x 3 matrices, rows one after the other ----------------------------------------------------------
+
+led_setup_turn_z(a) {
+	return [math.cos(a), -math.sin(a), 0.0, math.sin(a), math.cos(a), 0.0, 0.0, 0.0, 1.0];
+}
+
+led_setup_mul(a, b) {
+	out = [];
+	for(r = 0; r < 3; r++) {
+		for(c = 0; c < 3; c++)
+			out.push_back(a[r * 3] * b[c] + a[r * 3 + 1] * b[c + 3] + a[r * 3 + 2] * b[c + 6]);
+	}
+	return out;
+}
+
+//The columns of a place matrix of the stage that are the picture's right and up, as a rotation of the controller
+led_setup_rotation(m) {
+	x = [m[0], m[8], m[4]];
+	y = [m[2], m[10], m[6]];
+	lx = math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+	ly = math.sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+	if(lx < 1e-6 || ly < 1e-6)
+		return led_setup_turn_z(0.0);
+	for(i = 0; i < 3; i++) {
+		x[i] = x[i] / lx;
+		y[i] = y[i] / ly;
+	}
+	z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+	return [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+}
+
+//The angles of a place on the controller (place() of led_space.h: roll clockwise, then pitch, then yaw)
+led_setup_angles(r) {
+	d = 180.0 / math.PI;
+	s = math.clamp(-r[5], -1.0, 1.0);
+	if(math.abs(s) > 0.99999)
+		return [roll = -math.atan2(-r[1], r[0]) * d, pitch = math.asin(s) * d, yaw = 0.0];
+	return [roll = -math.atan2(r[3], r[4]) * d, pitch = math.asin(s) * d, yaw = math.atan2(r[2], r[8]) * d];
+}
+
+//--- the LEDs of a mapper ----------------------------------------------------------------------------
+
+//"Flower 3" -> "Flower"; a name that is only a number stays
+led_setup_without_number(name) {
+	end = name.size();
+	for(end > 0 && name.substr(end - 1, 1) >= "0" && name.substr(end - 1, 1) <= "9")
+		end--;
+	word = name.substr(0, end).strip();
+	return word != "" ? word : name;
+}
+
+//The groups of one LED Mapper with where its LEDs are: [[name, rotation, segments = [[universe, channel, out, wrap,
+//node, points = [x, y, z, ... in metres of the controller]]]], ...]
+//build: ledmap_build(scenes, ...), stage: the stage of the project (or None), aspect: width / height of the picture
+led_setup_groups(scenes, build, stage, aspect) {
+	placed = std.json(); //"scene:group" -> [points = x, y, z of the stage, offset of its first LED, rotation]
+	for(sg : ledmap_stage_groups(scenes, build)) {
+		for(s : build.slots) {
+			if(s.offset == sg.offset)
+				placed[s.scene + ":" + s.group] = [points = stage_leds_points(stage, sg, aspect), offset = sg.offset,
+					rotation = sg.paths.size() ? led_setup_turn_z(0.0) : led_setup_rotation(stage_leds_matrix(stage, sg.place))];
+		}
+	}
+	out = [];
+	by_group = std.json();
+	for(s : build.slots) {
+		k = s.scene + ":" + s.group;
+		at = placed.has(k) ? placed[k] : None;
+		if(!by_group.has(k)) {
+			by_group[k] = out.size();
+			out.push_back([name = scenes[s.scene].groups[s.group].name, rotation = at ? at.rotation : led_setup_turn_z(0.0), segments = []]);
+		}
+		points = [];
+		for(i = 0; i < s.count; i++) {
+			if(at) {
+				p = (s.offset - at.offset + i) * 3;
+				points.push_back(at.points[p]);
+				points.push_back(at.points[p + 2]);
+				points.push_back(at.points[p + 1]);
+			}
+			else {
+				points.push_back((s.leds[i].x - 0.5) * LED_SETUP_PICTURE_WIDTH);
+				points.push_back((0.5 - s.leds[i].y) * LED_SETUP_PICTURE_WIDTH / math.max(0.01, aspect));
+				points.push_back(0.0);
+			}
+		}
+		out[by_group[k]].segments.push_back([universe = s.start.universe, channel = s.start.channel, out = s.out, wrap = s.wrap, node = s.node, points = points]);
+	}
+	return out;
+}
+
+//--- the setup of the controller ---------------------------------------------------------------------
+
+//The angle that turns the LEDs a of a shape onto the LEDs b (in their plane), None: another shape
+led_setup_same(a, b) {
+	if(a.size() != b.size())
+		return None;
+	cross = 0.0;
+	dot = 0.0;
+	size = 0.0;
+	for(i = 0; i < a.size(); i += 3) {
+		cross += a[i] * b[i + 1] - a[i + 1] * b[i];
+		dot += a[i] * b[i] + a[i + 1] * b[i + 1];
+		size = math.max(size, math.max(math.abs(a[i]), math.abs(a[i + 1])));
+	}
+	turn = math.abs(cross) < 1e-9 && dot >= 0.0 ? 0.0 : math.atan2(cross, dot);
+	c = math.cos(turn);
+	s = math.sin(turn);
+	near = math.max(0.003, size * 0.01);
+	for(i = 0; i < a.size(); i += 3) {
+		if(math.abs(a[i] * c - a[i + 1] * s - b[i]) > near || math.abs(a[i] * s + a[i + 1] * c - b[i + 1]) > near || math.abs(a[i + 2] - b[i + 2]) > near)
+			return None;
+	}
+	return turn;
+}
+
+led_setup_millimetres(metres) {
+	return std.int(math.round(metres * 1000.0));
+}
+
+//groups: led_setup_groups() of all LED Mappers, layout: of the status of the controller, mac: its node.
+//[setup, leds, pieces, left_out = groups that hang on another node or on an output the controller does not have, error]
+led_setup_build(groups, layout, mac) {
+	shapes = [];     //[[name, parts, points], ...]
+	pieces = [];
+	places = [];
+	leds = 0;
+	left_out = 0;
+	per_output = math.max(1, layout.universes_per_output);
+	for(g : groups) {
+		//The strips in the order of the LEDs on the outputs. What follows without a gap is one piece
+		runs = [];
+		for(s : g.segments) {
+			output = std.int(s.universe / per_output);
+			if(s.node != mac || s.universe < 0 || output >= layout.outputs || s.points.size() == 0)
+				continue;
+			limit = ledmap_universe_limit(s.out, s.wrap);
+			start = std.int(((s.universe - output * per_output) * limit + s.channel) / s.out);
+			at = runs.size();
+			for(at > 0 && (runs[at - 1].output > output || (runs[at - 1].output == output && runs[at - 1].start > start)))
+				at--;
+			runs.insert(at, [output = output, start = start, points = s.points]);
+		}
+		if(!runs.size())
+			left_out++;
+		chunks = [];
+		for(r : runs) {
+			last = chunks.size() ? chunks[chunks.size() - 1] : None;
+			if(!last || last.output != r.output || last.end != r.start) {
+				last = [output = r.output, start = r.start, end = r.start, parts = [], points = []];
+				chunks.push_back(last);
+				last = chunks[chunks.size() - 1];
+			}
+			last.parts.push_back(std.int(r.points.size() / 3));
+			last.end = last.end + std.int(r.points.size() / 3);
+			for(v : r.points)
+				last.points.push_back(v);
+		}
+		for(n = 0; n < chunks.size(); n++) {
+			c = chunks[n];
+			//Its LEDs around their middle and not turned
+			mid = [0.0, 0.0, 0.0];
+			count = std.int(c.points.size() / 3);
+			for(i = 0; i < c.points.size(); i++)
+				mid[i % 3] = mid[i % 3] + c.points[i] / count;
+			r = g.rotation;
+			local = [];
+			for(i = 0; i < c.points.size(); i += 3) {
+				x = c.points[i] - mid[0];
+				y = c.points[i + 1] - mid[1];
+				z = c.points[i + 2] - mid[2];
+				local.push_back(r[0] * x + r[3] * y + r[6] * z);
+				local.push_back(r[1] * x + r[4] * y + r[7] * z);
+				local.push_back(r[2] * x + r[5] * y + r[8] * z);
+			}
+			shape = -1;
+			turn = 0.0;
+			for(i = 0; i < shapes.size() && shape < 0; i++) {
+				if(std.string(shapes[i].parts) != std.string(c.parts))
+					continue;
+				same = led_setup_same(shapes[i].points, local);
+				if(same != None) {
+					shape = i;
+					turn = same;
+					//"Flower 1" is no name for a shape that eight flowers have
+					shapes[i].name = led_setup_without_number(shapes[i].name);
+				}
+			}
+			name = chunks.size() > 1 ? g.name + " " + (n + 1) : g.name;
+			if(shape < 0) {
+				shape = shapes.size();
+				shapes.push_back([name = name, parts = c.parts, points = local]);
+			}
+			angles = led_setup_angles(led_setup_mul(r, led_setup_turn_z(turn)));
+			places.push_back([x = mid[0], y = mid[1], z = mid[2], roll = angles.roll, pitch = angles.pitch, yaw = angles.yaw, order = pieces.size()]);
+			pieces.push_back([shape = "vibevj" + (shape + 1), name = name, output = c.output, start = c.start, reversed = 0]);
+			leds += count;
+		}
+	}
+	error = "";
+	if(!pieces.size())
+		error = "No group of the LED Mapper is on this controller. Pick it as the node of the groups first.";
+	else if(pieces.size() > LED_SETUP_MAX_PIECES)
+		error = "The controller takes " + LED_SETUP_MAX_PIECES + " groups at most, these are " + pieces.size() + ".";
+	else if(leds > LED_SETUP_MAX_LEDS)
+		error = "The controller takes " + LED_SETUP_MAX_LEDS + " LEDs at most, these are " + leds + ".";
+	if(error)
+		return [setup = None, leds = leds, pieces = pieces.size(), left_out = left_out, error = error];
+
+	//The whole setup around the middle, on the stage it can be metres away
+	lo = [x = 1e9, y = 1e9, z = 1e9];
+	hi = [x = -1e9, y = -1e9, z = -1e9];
+	for(p : places) {
+		for(axis : ["x", "y", "z"]) {
+			lo[axis] = math.min(lo[axis], p[axis]);
+			hi[axis] = math.max(hi[axis], p[axis]);
+		}
+	}
+	for(p : places) {
+		for(axis : ["x", "y", "z"])
+			p[axis] = p[axis] - (lo[axis] + hi[axis]) / 2.0;
+	}
+	made = [shapes = [], pieces = pieces, active = 0,
+		variants = [[id = LED_SETUP_VARIANT, name = "From VibeVJ", arrange = [kind = "free"], places = places]]];
+	for(i = 0; i < shapes.size(); i++) {
+		s = shapes[i];
+		//The parts with the same LEDs are of one kind: an effect can take only the petals or only the middle
+		kinds = [];
+		parts = [];
+		for(count : s.parts) {
+			kind = 0;
+			for(kind < kinds.size() && kinds[kind] != count)
+				kind++;
+			if(kind == kinds.size())
+				kinds.push_back(count);
+			parts.push_back([math.min(kind, 7), count]);
+		}
+		xyz = "";
+		for(v : s.points)
+			xyz += (xyz == "" ? "" : " ") + led_setup_millimetres(v);
+		made.shapes["vibevj" + (i + 1)] = [kind = "points", name = s.name, parts = parts, xyz = xyz];
+	}
+	return [setup = made, leds = leds, pieces = pieces.size(), left_out = left_out, error = ""];
+}

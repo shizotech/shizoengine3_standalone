@@ -1,4 +1,4 @@
-<!-- generated from shizoscript_language_doc.md by post_compile.shio on 2026-11-19 - do not edit: edit the source and re-run post_compile.shio -->
+<!-- generated from shizoscript_language_doc.md by post_compile.shio on 2026-12-25 - do not edit: edit the source and re-run post_compile.shio -->
 
 # ShizoScript Code Generation
 
@@ -145,7 +145,7 @@ Guessing = failure
 ## 1. File Format
 
 - Source files use the `.shio` extension.
-- Compiled binaries use the `.shx` extension.
+- Bytecode file name probed by the loader (`.shx`); the serializer is not implemented.
 - Files are UTF-8 encoded.
 
 ## 2. Project Structure

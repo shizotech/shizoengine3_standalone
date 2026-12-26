@@ -5,7 +5,7 @@ The files are in strict mode (`#strict`).
 
 | File | What it is |
 |---|---|
-| `generator_module.shio` | `GeneratorModule`, the contract of a generator module, and the mixins `VideoIO`, `Transitionable`, `ItemStack` |
+| `generator_module.shio` | `GeneratorModule`, the contract of a generator module, and the mixins `VideoIO`, `Transitionable`, `ItemStack`, `TimelineClip` |
 | `legacy_module.shio` | `LegacyModule`: an asset with the old entry points behind the same methods |
 | `contract.shio` | `contract_missing()` / `contract_error()`: checks an object by the names of its methods |
 
@@ -68,6 +68,9 @@ number of seconds sets the length of the clip (in beats at the tempo now). The v
 its In to its Out point at its Speed, None while the video is not open (the timeline asks again for 10 s). Only for a
 video file dropped (or added over MCP without `length`) onto the main timeline.
 
+A class asset's default `dispatch()` ignores `clip_length` because it is not in `GENERATOR_COMMANDS`; implement
+`dispatch(cmd, value)` to answer it.
+
 Two clips that overlap on a lane both get their commands (both are active); the lane crossfades them over the overlap.
 
 A class asset:
@@ -91,7 +94,8 @@ create(generator, node) { return Fx(); }
 
 The old way stays: an asset or extension module with any of `save_state`, `load_state`, `save_view`, `load_view`,
 `dispatcher(generator, cmd, value)` and `on_free` as functions. `LegacyModule` gives them the methods of
-`GeneratorModule`. It is the one place where the engine asks a module which functions it has. `entry()` and
+`GeneratorModule`. It is where the optional legacy functions are looked up. The asset and extension loaders
+also use `has()` for `create`, `entry` and `update`; `generatoritem.shio` checks `load_extension` on the loader module. `entry()` and
 `update` / `update_pre` / `update_post` are still run by the extension loaders (`engine/generators/extensions/`).
 
 Tests: `_testing/vibevj_contracts.shio` (no GUI).

@@ -21,9 +21,11 @@ explains what you do with them.
 | [Linking](Linking.md) | Notches, dragging links, link types, the options of a control, envelopes, cable view |
 | [Clipview](Clipview.md) | Layers, clips, columns, Master / Mix / Transition, autoplay, live and next, macros |
 | [CueList](CueList.md) | Clips as lists of cues with big buttons |
+| [Show view](Show-View.md) | Where every picture goes, outputs without a picture, the check before the show |
 | [Timeline](Timeline.md) | Play, Stop, BPM and Tap, Bar, clips on lanes, the loop, the view switch, show mode |
 | [MIDI](MIDI.md) | Devices, MIDI learn, MIDI mapping |
 | [Web remote](Web-Remote.md) | A phone or tablet as a remote: transport, blackout, clips, your own faders; pairing and trust |
+| [LED controllers](LED-Controller.md) | Our own LED controllers in VibeVJ and on the phone: scenes, animations, beat, backup, RGBW |
 | [Audio](Audio.md) | Audio Input Analysis: beat, energy, break and drop |
 | [Python generators](Python-Generators.md) | A Python script as a generator: controls from `#@` comments, pictures in, values and a picture out |
 | [Video](Video.md) | Video clips: playback, speed, formats |

@@ -19,6 +19,9 @@ uniform float TRANSITION;
 //an empty Layer 1 made the whole output black (#574). A clip fading in on an empty layer fades from that picture.
 uniform int LAYER_EMPTY;
 
+//Set by the Clipview (Solo, Bypass): 1 while the layer is not seen. The layers below pass through, also during a fade
+uniform int LAYER_OFF;
+
 //How a crossfade into the clip of iChannel2 weighs the two clips (set by the timeline, #680 step 5): 0 linear, 1 equal
 //power (cos / sin: no dip of the brightness in the middle), 2 S curve. The Clipview leaves it at 0
 uniform int XFADE_CURVE;
@@ -99,6 +102,12 @@ void mainImage( out vec4 fragColor, in vec2 p )
 	vec4 c1 = texture( iChannel1, uv );
 	vec4 c2 = texture( iChannel0, uv );
 	vec4 c3 = texture( iChannel2, uv );
+
+	if(LAYER_OFF == 1)
+	{
+		fragColor = c1;
+		return;
+	}
 
 	if(LAYER_EMPTY == 1)
 	{

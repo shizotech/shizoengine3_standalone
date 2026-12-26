@@ -14,7 +14,7 @@ Generators are the core processing units of the VJ application. They can generat
 | **Sources** | Pictures made by a script (not a shader) | Text |
 | **Audio** | Audio analysis that drives everything else | AudioInputAnalysis |
 | **Input** | Video devices of this computer (webcams, capture cards; on macOS the screens) | Camera |
-| **Network** | Art-Net in and out, video in (NDI, Spout), CDJs over Pro DJ Link, DJ events as MIDI | ArtnetReceiver, ArtnetSender, NDIReceiver, SpoutReceiver, ProlinkBridge, ProlinkDecks, DJMidiOut |
+| **Network** | Art-Net in and out, Philips Hue lamps, video in (NDI, Spout), CDJs over Pro DJ Link, DJ events as MIDI | ArtnetReceiver, ArtnetSender, LEDController, HueEntertainment, HueSwitch, NDIReceiver, SpoutReceiver, ProlinkBridge, ProlinkDecks, DJMidiOut |
 | **Utility** | Pads, button fields, envelopes and small helpers | XYPad, XYPathPad, XYPositions, CurvePad, ColorSelector, Button-Feld, Control-Button-Matrix, EnvelopeOutput, StepChaser, LoopTrigger, control4, quantize, textbox, value_text, Chat, Director, broken |
 | **output** | Masks for an output | RGBMask (`legacy/` holds VideoToRGB, no longer in the asset list) |
 | **ExampleBasics** | Code examples for asset authors | custom_drawing_ui_controls |
@@ -34,7 +34,7 @@ Generators/
 ├── Sources/         Text
 ├── Audio/           AudioInputAnalysis
 ├── Input/           Camera
-├── Network/         ArtnetReceiver, ArtnetSender, NDIReceiver, SpoutReceiver, ProlinkBridge, ProlinkDecks, DJMidiOut
+├── Network/         ArtnetReceiver, ArtnetSender, LEDController, HueEntertainment, HueSwitch, NDIReceiver, SpoutReceiver, ProlinkBridge, ProlinkDecks, DJMidiOut
 ├── Utility/         XYPad, XYPathPad, XYPositions, CurvePad, ColorSelector, Button-Feld,
 │                    Control-Button-Matrix, EnvelopeOutput, StepChaser, LoopTrigger, control4,
 │                    quantize, textbox, value_text, Chat, Director, broken
@@ -92,6 +92,9 @@ Process audio input and generate reactive visual output based on audio analysis.
 ### Network Generators
 Handle network-based input/output:
 - **ArtnetReceiver / ArtnetSender**: DMX512 over Ethernet (Art-Net) in and out
+- **LEDController**: one of our own LED controllers: its show, animations recorded here, backup, phone page
+- **HueEntertainment**: Philips Hue lamps of an entertainment area, live from a picture or from colours (Hue Entertainment stream)
+- **HueSwitch**: Philips Hue lights and plugs on and off, a linkable button each (Hue REST API)
 - **NDIReceiver / SpoutReceiver**: video from other programs (NDI on every system, Spout on Windows)
 - **ProlinkBridge / ProlinkDecks**: CDJ data (Pioneer Pro DJ Link) from DJ Watch (the ESP32 formerly called prolink-bridge) or, without it, through a network card of this computer, and a deck view of it
 - **DJMidiOut**: the beats, phrases, drops, track loads and values of a deck as MIDI notes and controllers to a MIDI output, and the SoundSwitch preset (bank select + AutoLoop per phrase); reads the device of a ProlinkBridge / ProlinkDecks

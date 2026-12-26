@@ -11,9 +11,9 @@ you learn the Patchview, the *Assets* tab, links and their types, and the audio 
 
 ## Make room
 
-1. In the sidebar, open the *Projects* tab and click *New project*. Answer *Yes*.
-2. The big area asks "What goes here?". Click the *Patchview* tile. A Patchview is a free canvas for generator
-   windows: they sit where you drop them, and the links between them are drawn as cables.
+1. In the sidebar, open the *Projects* tab and click *New project*. If a project is open, VibeVJ asks if it should save it first.
+2. On the [start screen](Getting-Started.md#the-start-screen), under *Or start empty with one view*, click *Patchview*.
+   A Patchview is a free canvas for generator windows: they sit where you drop them, and the links between them are drawn as cables.
 
 Scroll with the mouse wheel to zoom the canvas, drag with the right mouse button to move it. More:
 [Zoom and the grid of a Patchview](The-Screen.md#zoom-and-the-grid-of-a-patchview).

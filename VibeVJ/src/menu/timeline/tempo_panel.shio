@@ -1,10 +1,14 @@
-//Tempo to lighting desks and Ableton Link: the settings and the status of prolink.tempo_out() (modules/shzmodule_prolink,
+//Tempo and beats to lighting desks, LED controllers and Ableton Link: the settings and the status of prolink.tempo_out() (modules/shzmodule_prolink,
 //tempo/tempo_out.h), as a panel that VibeVJ shows in the TC popup of the timeline (timecode.shio) and the DJ Watch program
-//in its tab "Send BPM" (_standalones/djwatch_standalone). Both load this file at run time with std.module().load_file:
+//in its tab "Outputs" (_standalones/djwatch_standalone). Both load this file at run time with std.module().load_file:
 //with a prolink module built before tempo_out existed it does not compile (a namespace function it lacks is a compile
 //error of the whole file), then only this panel is missing.
+//One row per target: its name is the switch (green: it sends), then what it does, then the arrow that opens its settings
+//under the row (one row open at a time).
 //The sender runs on a thread of the module; the panel only sets it up and shows what it does:
 //- Ableton Link: leads the session with the tempo and the bar of the clock (or follows it: set_link_follow)
+//- LED controllers (esp_shizoscriptV3) that run without VibeVJ: they look for a DJ program in the network by themselves
+//  and get tempo, beat, phrase and levels (prolink_osc.h). Needs no address
 //- OSC tempo: a float to ip:port/address (Resolume, QLC+, any OSC receiver)
 //- grandMA3 / onPC: a command line over OSC (/cmd), default "Master 3.1 At BPM {bpm}"
 //- grandMA2 / onPC: Telnet (port 30000) with login, default "SpecialMaster 3.16 At {bpm}" (whole numbers)
@@ -13,16 +17,26 @@
 import nanogui;
 import prolink;
 
-TEMPO_TARGETS = ["link", "osc", "ma3", "ma2", "daslight", "chamsys", "os2l"];
-TEMPO_TARGET_NAMES = ["Ableton Link", "OSC tempo (Resolume, QLC+ …)", "grandMA3 / onPC (OSC)", "grandMA2 / onPC (Telnet)",
-	"Daslight (tap on every beat)", "ChamSys MagicQ (tap on every beat)", "OS2L (Wolfmix WTOOLS)"];
+TEMPO_TARGETS = ["link", "leds", "osc", "ma3", "ma2", "daslight", "chamsys", "os2l"];
+TEMPO_TARGET_NAMES = ["Ableton Link", "LED controllers", "OSC tempo", "grandMA3", "grandMA2", "Daslight", "ChamSys MagicQ", "OS2L"];
+TEMPO_TARGET_TIPS = [
+	link = "Leads the Ableton Link session of the network with the tempo and the bar: Resolume, Ableton Live, Traktor, Daslight and other Link programs follow",
+	leds = "LED controllers that run without VibeVJ (standalone) play in time: they find this program in the network by themselves and get tempo, beat, phrase (Break, Drop …) and levels",
+	osc = "The tempo as a number to an OSC address: Resolume, QLC+, any program that takes OSC",
+	ma3 = "The tempo to a speed master of grandMA3 / onPC, as a command over OSC",
+	ma2 = "The tempo to a speed master of grandMA2 / onPC, as a command over Telnet",
+	daslight = "A tap on every beat to Daslight, over OSC",
+	chamsys = "A tap on every beat to ChamSys MagicQ, over OSC",
+	os2l = "A beat message on every beat (OS2L, the protocol of VirtualDJ): Wolfmix through its software WTOOLS",
+];
 //The field of address / command of each target: its placeholder and tooltip ("" = none)
-TEMPO_TEXT_FIELD = [link = "", osc = "address", ma3 = "command", ma2 = "command", daslight = "address", chamsys = "address", os2l = ""];
+TEMPO_TEXT_FIELD = [link = "", leds = "", osc = "address", ma3 = "command", ma2 = "command", daslight = "address", chamsys = "address", os2l = ""];
 
 //The settings of a new project: everything off
 tempo_defaults() {
 	return [
 		link = [on = 0, phase = 1, start_stop = 0],
+		leds = [on = 0, port = 9001],
 		osc = [on = 0, ip = "127.0.0.1", port = 7000, address = "/bpm"],
 		ma3 = [on = 0, ip = "", port = 8000, command = "Master 3.1 At BPM {bpm}"],
 		ma2 = [on = 0, ip = "", port = 30000, user = "administrator", password = "admin", command = "SpecialMaster 3.16 At {bpm}"],
@@ -44,100 +58,172 @@ class tempo_panel
 {
 	out = None;            //prolink.tempo_out()
 	cfg = None;            //the settings, in the form tempo_out.configure() takes
-	shown = 0;             //the index of the target the fields show
+	shown = -1;            //the index of the target whose settings are open, -1 = none
 	link_follow = false;   //the timeline chases the Link session: the peer follows instead of leading
 	on_change = None;      //fn() after the user changed a setting (the DJ Watch program saves then)
+	base = None;           //settings of the host over tempo_defaults(), e.g. [leds = [on = 1]]
 	last_status = None;
 	ticks = 0;
-	names_shown = "";
-	managed target_box = None;
-	managed on_btn = None;
-	managed test_btn = None;
-	managed search_btn = None;
-	managed phase_btn = None;
-	managed start_stop_btn = None;
-	managed address_row = None;
-	managed ip_box = None;
-	managed port_box = None;
-	managed text_box = None;
-	managed login_row = None;
-	managed user_box = None;
-	managed pass_box = None;
-	managed status_label = None;
+	width = 320;
+	rows = std.json();     //per target its widgets: switch, status, arrow, box (the settings), and in it those it has
 	parent = None;
 
-	//Builds the fields into a widget with a vertical layout, `width` wide
-	__init__(area, width) {
+	//Builds the rows into a widget with a vertical layout, `w` wide
+	__init__(area, w, host_defaults = None) {
 		parent = area;
+		width = w;
+		base = host_defaults;
 		out = prolink.tempo_out();
-		cfg = tempo_defaults();
-		target_box = area.combobox().fixed_width(width).fixed_height(26)
-			.tooltip("Where the tempo and the beats go: pick a target, switch it on with Send. Several can be on at once (\"· on\" after their names)");
-		target_box.on_change([this](index, text){
-			if(index >= 0 && index < TEMPO_TARGETS.size())
-				this.show_target(index);
+		cfg = defaults();
+		for(i = 0; i < TEMPO_TARGETS.size(); i++)
+			build_row(area, i);
+		//A prolink module built before the LED controllers were a target has no such row
+		if(!out.config().has("leds"))
+			rows.leds.row.visible(false);
+		apply();
+		for(name : TEMPO_TARGETS)
+			show_row(name);
+		show_status(true);
+	}
+
+	//The settings of a new project
+	defaults() {
+		c = tempo_defaults();
+		for(name, given : base ?? std.json()) {
+			for(k, v : given)
+				c[name][k] = v;
+		}
+		return c;
+	}
+
+	build_row(area, index) {
+		name = TEMPO_TARGETS[index];
+		r = std.json();
+		rows[name] = r;
+		r.row = area.widget().fixed_width(width).fixed_height(28).layout(nanogui.layout_horizontal());
+		r.switch = r.row.pushbutton(TEMPO_TARGET_NAMES[index]).fixed_width(130).fixed_height(26).tooltip(TEMPO_TARGET_TIPS[name]);
+		r.switch.on_change([this, name](v){
+			this.set_value(name, "on", v ? 1 : 0);
+			//Switched on: its settings, where there is something to fill in
+			if(v && this.cfg[name].has("ip") && this.cfg[name].ip == "")
+				this.open(name);
 		});
-		row = area.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
-		on_btn = row.pushbutton("Send").fixed_width(70).tooltip("Send to this target");
-		on_btn.on_change([this](v){
-			this.set_field("on", v ? 1 : 0);
+		r.status = r.row.label("").font_size(13).fixed_width(width - 166).fixed_height(26);
+		r.arrow = r.row.button("").icon(nanogui.icon("chevron_right")).transparent(true).font_size(11).fixed_width(26).fixed_height(26).tooltip("Settings of this target");
+		r.arrow.on_click([this, name](){
+			this.open(name);
 		});
-		test_btn = row.button("Send test").fixed_width(90)
-			.tooltip("A test to check the connection and the mapping on the desk: the tempo once (120 BPM when there is none), or eight taps / beats at 120 BPM");
-		test_btn.on_click([this](){
-			this.test();
-		});
-		search_btn = row.button("Search").fixed_width(80)
-			.tooltip("Look for a grandMA2 (console or onPC) on this computer and in the local networks: its Telnet port 30000 answers. Takes a few seconds; nothing is sent but the connect");
-		search_btn.on_click([this](){
-			this.search();
-		});
-		phase_btn = row.pushbutton("Bar").fixed_width(60)
-			.tooltip("Lead the bar phase too, not only the tempo: the other Link programs play their bars on the bars of the timeline (quantum 4)");
-		phase_btn.on_change([this](v){
-			this.set_field("phase", v ? 1 : 0);
-		});
-		start_stop_btn = row.pushbutton("Start/Stop").fixed_width(90)
-			.tooltip("Start / stop sync: Play and Stop go to the Link session (programs with start / stop sync on start and stop with it)");
-		start_stop_btn.on_change([this](v){
-			this.set_field("start_stop", v ? 1 : 0);
-		});
-		address_row = area.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
-		ip_box = address_row.textbox("").editable(true).alignment("left").fixed_width(math.max(100, width - 80)).placeholder("IP address")
+
+		//Its settings, built when they are opened first
+		r.box = area.widget().fixed_width(width).layout(nanogui.layout_vertical());
+		r.box.visible(false);
+	}
+
+	build_box(name) {
+		r = rows[name];
+		if(r.has("built"))
+			return None;
+		r.built = 1;
+		box = r.box;
+		inner = width - 12;
+		field = TEMPO_TEXT_FIELD[name];
+		if(name == "link") {
+			row = box.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
+			row.widget().fixed_width(8);
+			r.phase = row.pushbutton("Bar").fixed_width(70)
+				.tooltip("Lead the bar phase too, not only the tempo: the other Link programs play their bars on the bars of the timeline (quantum 4)");
+			r.phase.on_change([this](v){
+				this.set_value("link", "phase", v ? 1 : 0);
+			});
+			r.start_stop = row.pushbutton("Start/Stop").fixed_width(90)
+				.tooltip("Start / stop sync: Play and Stop go to the Link session (programs with start / stop sync on start and stop with it)");
+			r.start_stop.on_change([this](v){
+				this.set_value("link", "start_stop", v ? 1 : 0);
+			});
+			return None;
+		}
+		if(name == "leds") {
+			r.names = box.label("").font_size(13).fixed_width(width).fixed_height(22)
+				.tooltip("The controllers that listen now. A controller follows the DJ program it found first, until that one is gone");
+			return None;
+		}
+		row = box.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
+		row.widget().fixed_width(8);
+		r.ip = row.textbox("").editable(true).alignment("left").fixed_width(inner - 180).placeholder("IP address")
 			.tooltip("The IPv4 address of the desk or program (127.0.0.1: this computer). Enter to take it");
-		ip_box.on_change([this](text){
-			this.set_field("ip", std.string(text).trim());
+		r.ip.on_change([this, name](text){
+			this.set_value(name, "ip", std.string(text).trim());
 		});
-		port_box = address_row.textbox("").editable(true).alignment("left").fixed_width(76).placeholder("Port")
+		r.port = row.textbox("").editable(true).alignment("left").fixed_width(64).placeholder("Port")
 			.tooltip("The port it listens on (OSC: UDP, grandMA2 and OS2L: TCP)");
-		port_box.on_change([this](text){
+		r.port.on_change([this, name](text){
 			v = std.int(std.string(text).trim());
 			if(v > 0 && v < 65536)
-				this.set_field("port", v);
+				this.set_value(name, "port", v);
 			else
-				this.show_target(this.shown);
+				this.show_row(name);
 		});
-		text_box = area.textbox("").editable(true).alignment("left").fixed_width(width).fixed_height(26);
-		text_box.on_change([this](text){
-			name = TEMPO_TARGETS[this.shown];
-			field = TEMPO_TEXT_FIELD[name];
-			if(field != "")
-				this.set_field(field, std.string(text));
+		r.test = row.button("Test").fixed_width(50)
+			.tooltip("A test to check the connection and the mapping on the desk: the tempo once (120 BPM when there is none), or eight taps / beats at 120 BPM");
+		r.test.on_click([this, name](){
+			this.test(name);
 		});
-		login_row = area.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
-		user_box = login_row.textbox("").editable(true).alignment("left").fixed_width(math.floor(width / 2)).placeholder("User")
-			.tooltip("A user of the show file on the desk (every grandMA2 show has administrator with the password admin). Case sensitive");
-		user_box.on_change([this](text){
-			this.set_field("user", std.string(text).trim());
-		});
-		pass_box = login_row.textbox("").editable(true).alignment("left").fixed_width(math.floor(width / 2)).placeholder("Password")
-			.tooltip("The password of that user");
-		pass_box.on_change([this](text){
-			this.set_field("password", std.string(text));
-		});
-		status_label = area.label("").font_size(13).fixed_width(width).fixed_height(20);
-		apply();
-		show_target(0);
+		if(name == "ma2") {
+			r.search = row.button("Search").fixed_width(58)
+				.tooltip("Look for a grandMA2 (console or onPC) on this computer and in the local networks: its Telnet port 30000 answers. Takes a few seconds; nothing is sent but the connect");
+			r.search.on_click([this](){
+				this.search();
+			});
+		}
+		if(field != "") {
+			row = box.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
+			row.widget().fixed_width(8);
+			r.text = row.textbox("").editable(true).alignment("left").fixed_width(inner);
+			r.text.on_change([this, name, field](text){
+				this.set_value(name, field, std.string(text));
+			});
+			if(field == "address") {
+				r.text.placeholder(name == "osc" ? "OSC address, e.g. /bpm" : "OSC addresses, e.g. /tap, /tap2");
+				r.text.tooltip(name == "osc" ? "The OSC address the tempo goes to, as a float (BPM)" :
+					"The OSC addresses that get a tap on every beat, separated by commas (" + (name == "daslight" ? "Daslight: the value 255, then 0 after 30 ms" : "ChamSys: a message without a value; map it to Tap to Time") + ")");
+			}
+			else {
+				r.text.placeholder("Command, {bpm} = the tempo");
+				r.text.tooltip(name == "ma2" ? "The command line of the grandMA2; {bpm} is the tempo in whole numbers (the MA2 command line takes no fractions). Default: SpecialMaster 3.16 At {bpm} (speed master 16)" :
+					"The command line sent to /cmd of the grandMA3; {bpm} is the tempo with one decimal. Default: Master 3.1 At BPM {bpm}");
+			}
+		}
+		if(name == "ma2") {
+			row = box.widget().fixed_width(width).fixed_height(26).layout(nanogui.layout_horizontal());
+			row.widget().fixed_width(8);
+			r.user = row.textbox("").editable(true).alignment("left").fixed_width(math.floor(inner / 2) - 2).placeholder("User")
+				.tooltip("A user of the show file on the desk (every grandMA2 show has administrator with the password admin). Case sensitive");
+			r.user.on_change([this](text){
+				this.set_value("ma2", "user", std.string(text).trim());
+			});
+			r.pass = row.textbox("").editable(true).alignment("left").fixed_width(math.floor(inner / 2) - 2).placeholder("Password")
+				.tooltip("The password of that user");
+			r.pass.on_change([this](text){
+				this.set_value("ma2", "password", std.string(text));
+			});
+		}
+	}
+
+	//Opens the settings of a target under its row (the ones open before close), or closes them
+	open(name) {
+		i = tempo_index(TEMPO_TARGETS, name);
+		shown = i == shown ? -1 : i;
+		for(k = 0; k < TEMPO_TARGETS.size(); k++) {
+			r = rows[TEMPO_TARGETS[k]];
+			if(k == shown) {
+				build_box(TEMPO_TARGETS[k]);
+				show_row(TEMPO_TARGETS[k]);
+			}
+			r.box.visible(k == shown);
+			r.arrow.icon(nanogui.icon(k == shown ? "chevron_down" : "chevron_right"));
+		}
+		relayout();
+		show_status(true);
 	}
 
 	// =========================================================================
@@ -161,15 +247,15 @@ class tempo_panel
 		show_status(true);
 	}
 
-	//One field of the target shown
-	set_field(field, value) {
-		name = TEMPO_TARGETS[shown];
+	//One field of a target
+	set_value(name, field, value) {
 		t = cfg[name];
 		if(t[field] == value)
 			return None;
 		t[field] = value;
 		apply();
-		show_target(shown);
+		show_row(name);
+		show_status(true);
 		if(on_change)
 			on_change();
 	}
@@ -189,7 +275,7 @@ class tempo_panel
 				t[k] = std.string(v);
 		}
 		apply();
-		show_target(i); //the fields show what was set
+		show_row(name); //the fields show what was set
 		if(on_change)
 			on_change();
 		return true;
@@ -201,7 +287,7 @@ class tempo_panel
 
 	//Saved settings over the defaults (a key it does not know stays out)
 	load_state(st) {
-		cfg = tempo_defaults();
+		cfg = defaults();
 		if(st) {
 			for(name, saved : st) {
 				if(!cfg.has(name) || !std.is_json(saved))
@@ -212,7 +298,9 @@ class tempo_panel
 			}
 		}
 		apply();
-		show_target(shown);
+		for(name : TEMPO_TARGETS)
+			show_row(name);
+		show_status(true);
 	}
 
 	any_on() {
@@ -228,7 +316,7 @@ class tempo_panel
 		text = "";
 		for(i = 0; i < TEMPO_TARGETS.size(); i++) {
 			if(cfg[TEMPO_TARGETS[i]].on)
-				text += (text == "" ? "" : " · ") + TEMPO_TARGET_NAMES[i].split(" (")[0];
+				text += (text == "" ? "" : " · ") + TEMPO_TARGET_NAMES[i];
 		}
 		return text;
 	}
@@ -247,6 +335,12 @@ class tempo_panel
 		out.follow_deck(device, deck);
 	}
 
+	//The clock stays the one of update(): the decks of a prolink device tell the LED controllers phrase, cue and title
+	follow_music(device) {
+		if(cfg.leds.on && out.config().has("leds")) //a module built before this has neither
+			out.decks(device);
+	}
+
 	link() {
 		return out.link();
 	}
@@ -255,14 +349,9 @@ class tempo_panel
 		return out.status();
 	}
 
-	test() {
-		name = TEMPO_TARGETS[shown];
+	test(name) {
 		if(!cfg[name].on) {
-			status_label.caption("Switch it on first (Send)");
-			return false;
-		}
-		if(name == "link") {
-			status_label.caption("Ableton Link has no test: the status shows the session");
+			rows[name].status.caption("Switch it on first");
 			return false;
 		}
 		return out.test(name);
@@ -271,71 +360,51 @@ class tempo_panel
 	//A test to a target by name (MCP); false when it is off or unknown
 	test_target(name) {
 		i = tempo_index(TEMPO_TARGETS, name);
-		if(i < 0 || name == "link" || !cfg[name].on)
+		if(i < 0 || name == "link" || name == "leds" || !cfg[name].on)
 			return false;
 		return out.test(name);
 	}
 
 	search() {
 		out.scan_ma2();
-		status_label.caption("Looking for a grandMA2…");
+		rows.ma2.status.caption("Looking for a grandMA2…");
 	}
 
 	// =========================================================================
 	// Showing
 	// =========================================================================
 
-	//The fields of one target
-	show_target(index) {
-		shown = index;
-		name = TEMPO_TARGETS[index];
+	set_box(box, text) {
+		if(box.value() != text)
+			box.value(text);
+	}
+
+	set_push(btn, v) {
+		if(btn.pushed() != (v ? true : false))
+			btn.pushed(v ? true : false);
+	}
+
+	//The switch of a target, and its fields when they are built
+	show_row(name) {
+		r = rows[name];
 		t = cfg[name];
-		if(target_box.selected() != index)
-			target_box.selected(index);
-		is_link = name == "link";
-		if(on_btn.pushed() != (t.on ? true : false))
-			on_btn.pushed(t.on ? true : false);
-		test_btn.visible(!is_link);
-		search_btn.visible(name == "ma2");
-		phase_btn.visible(is_link);
-		start_stop_btn.visible(is_link);
-		if(is_link) {
-			if(phase_btn.pushed() != (t.phase ? true : false))
-				phase_btn.pushed(t.phase ? true : false);
-			if(start_stop_btn.pushed() != (t.start_stop ? true : false))
-				start_stop_btn.pushed(t.start_stop ? true : false);
+		set_push(r.switch, t.on);
+		if(!r.has("built"))
+			return None;
+		if(name == "link") {
+			set_push(r.phase, t.phase);
+			set_push(r.start_stop, t.start_stop);
 		}
-		address_row.visible(!is_link);
-		if(!is_link) {
-			if(ip_box.value() != t.ip)
-				ip_box.value(t.ip);
-			if(port_box.value() != std.string(t.port))
-				port_box.value(std.string(t.port));
+		if(r.has("ip")) {
+			set_box(r.ip, t.ip);
+			set_box(r.port, std.string(t.port));
 		}
-		field = TEMPO_TEXT_FIELD[name];
-		text_box.visible(field != "");
-		if(field == "address") {
-			text_box.placeholder(name == "osc" ? "OSC address, e.g. /bpm" : "OSC addresses, e.g. /tap, /tap2");
-			text_box.tooltip(name == "osc" ? "The OSC address the tempo goes to, as a float (BPM)" :
-				"The OSC addresses that get a tap on every beat, separated by commas (" + (name == "daslight" ? "Daslight: the value 255, then 0 after 30 ms" : "ChamSys: a message without a value; map it to Tap to Time") + ")");
+		if(r.has("text"))
+			set_box(r.text, t[TEMPO_TEXT_FIELD[name]]);
+		if(r.has("user")) {
+			set_box(r.user, t.user);
+			set_box(r.pass, t.password);
 		}
-		else if(field == "command") {
-			text_box.placeholder("Command, {bpm} = the tempo");
-			text_box.tooltip(name == "ma2" ? "The command line of the grandMA2; {bpm} is the tempo in whole numbers (the MA2 command line takes no fractions). Default: SpecialMaster 3.16 At {bpm} (speed master 16)" :
-				"The command line sent to /cmd of the grandMA3; {bpm} is the tempo with one decimal. Default: Master 3.1 At BPM {bpm}");
-		}
-		if(field != "" && text_box.value() != t[field])
-			text_box.value(t[field]);
-		login_row.visible(name == "ma2");
-		if(name == "ma2") {
-			if(user_box.value() != t.user)
-				user_box.value(t.user);
-			if(pass_box.value() != t.password)
-				pass_box.value(t.password);
-		}
-		show_names();
-		relayout();
-		show_status(true);
 	}
 
 	//Fields shown or hidden: the area and the widgets around it (a collapsable of the DJ Watch program) take the new height
@@ -352,54 +421,50 @@ class tempo_panel
 		}
 	}
 
-	//The target names in the box, "· on" after those that send
-	show_names() {
-		names = [];
-		key = "";
-		for(i = 0; i < TEMPO_TARGETS.size(); i++) {
-			on = cfg[TEMPO_TARGETS[i]].on ? true : false;
-			names.push_back(TEMPO_TARGET_NAMES[i] + (on ? "  · on" : ""));
-			key += on ? "1" : "0";
-		}
-		if(key == names_shown)
-			return None;
-		names_shown = key;
-		target_box.items(names);
-		target_box.selected(shown);
-	}
-
 	//Every frame (the status of the sender changes every 100 ms)
 	tick() {
 		ticks++;
-		if(ticks % 6 == 0)
+		if(ticks % 15 == 0)
 			show_status(false);
 	}
 
+	//What every target does, while the panel is on the screen; a target that is off says nothing
 	show_status(now) {
-		if(!now && !parent.visible())
+		if(!now && !parent.visible_recursive())
 			return None;
 		st = out.status();
 		last_status = st;
-		name = TEMPO_TARGETS[shown];
-		text = "";
-		if(st && st.targets && st.targets.has(name))
-			text = st.targets[name].text;
-		if(name == "ma2" && st && st.scan) {
-			if(st.scan.running)
+		if(!st || !st.targets)
+			return None;
+		for(name : TEMPO_TARGETS) {
+			r = rows[name];
+			text = cfg[name].on && st.targets.has(name) ? st.targets[name].text : "";
+			if(name == "link" && link_follow)
+				text = "The timeline follows it (Follow)";
+			if(name == "ma2" && st.scan && st.scan.running)
 				text = "Looking for a grandMA2…";
-			else if(st.scan.done && search_btn.visible() && st.scan.found.size() > 0 && cfg.ma2.ip == "") {
-				//The first desk found goes into the field
-				for(f : st.scan.found) {
-					if(f.sure) {
-						set_field("ip", f.host);
-						break;
-					}
-				}
+			if(r.status.caption() != text) {
+				r.status.caption(text);
+				r.status.tooltip(text);
 			}
 		}
-		if(status_label.caption() != text) {
-			status_label.caption(text);
-			status_label.tooltip(text);
+		if(rows.leds.has("built")) {
+			text = "";
+			for(l : st.leds ?? [])
+				text += (text == "" ? "" : ", ") + (l.name ? l.name : l.ip);
+			if(text == "")
+				text = cfg.leds.on ? "None in the network yet. They look by themselves." : "On: controllers in the network find it by themselves.";
+			if(rows.leds.names.caption() != text)
+				rows.leds.names.caption(text);
+		}
+		//The first desk the search found goes into the field
+		if(st.scan && st.scan.done && !st.scan.running && cfg.ma2.ip == "" && rows.ma2.has("built")) {
+			for(f : st.scan.found) {
+				if(f.sure) {
+					set_value("ma2", "ip", f.host);
+					break;
+				}
+			}
 		}
 	}
 

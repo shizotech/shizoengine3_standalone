@@ -20,7 +20,7 @@ what comes with VibeVJ and where it is in the *Assets* tab of the [sidebar](The-
 
    An asset is a folder too, but you rarely open it: its arrow is faint. A name too long for the sidebar ends in "…";
    rest the mouse on it to read all of it.
-2. Open a folder with its arrow, or type part of a name into *Filter*.
+2. Open a folder with a click on its name or its arrow, or type part of a name into *Filter*.
 3. Drag the asset into a view. Where it lands decides what it becomes:
    - in a [Patchview](The-Screen.md#views-and-tabs): a window of its own;
    - in an [area](The-Screen.md#dropping-an-asset): the view of that area, a split or a tab;
@@ -37,7 +37,7 @@ How a generator window works is on [Generators](Generators.md). Your own setting
 | `Generators` | Values, audio, network and helpers: see below. `Generators/Python` holds [Python generators](Python-Generators.md). |
 | `Generators` | Values, audio, network and helpers: see below. `Native` holds [native assets](#native-assets). |
 | `Shaders` | Pictures and effects: `Sources`, `Effects`, `Utilities`. |
-| `Views` | The views: *Clipview*, *CueList*, *Patchview*, *Tabview*, with their presets and saved layouts. See [Views and tabs](The-Screen.md#views-and-tabs). |
+| `Views` | The views: *Clipview*, *CueList*, *Patchview*, *Tabview*, *Links*, *Show*, with their presets and saved layouts. See [Views and tabs](The-Screen.md#views-and-tabs). |
 | `Mapping` | *MapLab*, *LEDMapper*, *MaskTransform*. See [Mapping](Output-and-Devices.md#mapping). |
 | `Fixtures`, `FixturesEffects` | Lamps and effects over them: the Phaser, FixtureState, and the [lighting desk](Lighting-Desk.md) (Programmer, Executors, LampValues, CueTrigger). See [Fixtures](Output-and-Devices.md#fixtures). |
 | `Textures`, `Videos` | Pictures and [video files](Video.md). Each opens as a generator with an *Out* port. A PNG picture reaches a shader upright: its *Flip Y* is on for a new picture (a project saved before keeps its setting), and a grey picture arrives as grey. |
@@ -224,6 +224,9 @@ Native code runs with the full rights of VibeVJ: only use native assets you trus
 |---|---|
 | *AudioInputAnalysis* | Beat, tempo, energy and breaks from the music: [Audio](Audio.md). |
 | *ArtnetSender*, *ArtnetReceiver* | Single Art-Net channels out and in: [Art-Net](Output-and-Devices.md#art-net). |
+| *LEDController* | Our own LED controllers: their scenes, beat, animations recorded in VibeVJ, backup and phone page: [LED controllers](LED-Controller.md). |
+| *HueEntertainment* | Philips Hue lamps follow the picture or colours, live: [Philips Hue](Output-and-Devices.md#philips-hue). |
+| *HueSwitch* | Philips Hue lights and plugs on and off, a linkable button each: [On and off](Output-and-Devices.md#philips-hue-on-and-off). |
 | *NDIReceiver*, *SpoutReceiver* | Video from other programs (Spout on Windows, Syphon on macOS): [Receiving video](Output-and-Devices.md#receiving-video). |
 | *ProlinkBridge*, *ProlinkDecks* | Tempo, beat and waveforms of CDJs: [Prolink](Output-and-Devices.md#prolink-cdjs). |
 | *DJMidiOut* | What the DJ does as MIDI notes and controllers, and for SoundSwitch: [DJ MIDI out](Output-and-Devices.md#dj-midi-out). |
@@ -441,11 +444,50 @@ height*, *Single color*; *Color A*, *Color B*), *Depth fade*, then *Exposure*, *
 
 ## Your own files
 
-- **Pictures and videos:** copy them into `VibeVJ/assets/Textures` or `VibeVJ/assets/Videos` (or any folder below
+- **Pictures (PNG, JPG, BMP, TGA) and videos:** copy them into `VibeVJ/assets/Textures` or `VibeVJ/assets/Videos` (or any folder below
   `assets`), then press refresh in the *Assets* tab.
 - **Presets** are written into the asset they belong to.
 - **Layouts** you save from a view tab are in `Views` and are offered in every
   [empty area](The-Screen.md#an-empty-area).
+
+## Files from the L300 app
+
+![The Assets tab switched to L300: the models and pictures of a project, one of the models on the stage with its edges shown](media/l300-assets.png)
+
+The app of the collective L300 keeps the files of its projects: 3D models, pictures and videos, and finished devices: a
+model with its LEDs and its animations. VibeVJ can take them from there, without a download in between.
+
+**Connect it once**
+
+1. In the L300 app: *Einstellungen › VibeVJ*. Switch on *VibeVJ darf mit deinen Projekten arbeiten* and copy the link.
+2. In VibeVJ: *Devices › Network › Web remote › Pairing and controls…*, page *Pairing*: paste the link into the address
+   of [Announce](Web-Remote.md#announce). *Announce* itself can stay off.
+
+The *Assets* tab now has a switch at the top: *VibeVJ* shows your assets, *L300* the projects of the app that have files
+VibeVJ can use. Without the link there is no switch.
+
+**Use a file**
+
+1. Click *L300*, then a project. Every model has a picture made from the file itself; *Find a project* searches the list.
+2. A **3D model**: double-click it, or *Put on stage*. It lands in the middle of the [stage](Stage.md), selected. *LEDs
+   along the edges* does the same and shows its edges at once: click the ones your strips run on
+   ([LEDs along edges](Stage.md#leds-along-edges)).
+3. A **picture** or a **video**: *Load*, then drag it onto a view, like any file of the *Assets* tab. A model can be dragged
+   into the 3D view of the stage as well.
+
+4. A **device** (at the top, with the number of its LEDs and animations): double-click it, or *Put on stage*. Its models
+   stand on the stage, its LEDs hang on them, and a view tab with its name holds its animations and the LEDMapper. Put it
+   on the stage again and one more stands beside it, showing the same picture. How to make one:
+   [Save a device](Stage.md#save-a-device).
+
+What you use is copied into your assets, into `Stage/L300`, `Textures/L300` or `Videos/L300` with a folder for the
+project, so a show keeps working without internet. When somebody puts a newer file into the app, the tile says *newer
+version*; your copy stays as it is until you load the new one with the button.
+
+- VibeVJ sees the projects you may see in the app. It changes nothing there but the devices you save.
+- Pictures: PNG, JPG, BMP and TGA. Models: 3MF, STL, OBJ, GLB and STEP ([Model files](Stage.md#model-files)). A STEP file has no picture before it is
+  converted on the stage.
+- The refresh button asks the app again. *The app does not let VibeVJ work with your projects*: the switch of step 1 is off.
 
 ## Shaders › Blur, time, motion and particles
 

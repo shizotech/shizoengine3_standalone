@@ -27,7 +27,7 @@ does. Links, MIDI and the Art-Net mapping of a console keep working on top of it
 
 ## The way of a console
 
-1. **Lamps:** set them up in the fixture setup. For the video: *Lamps for slices* in MapLab (a ProjectionZone for every
+1. **Lamps:** set them up in the fixture setup. For the video: *Lamps for all slices* in MapLab (a ProjectionZone for every
    slice), *New look* in LampValues (a Look for a shader).
 2. **Select** them in the Programmer: a group, or lamps.
 3. **Set values:** the rows in the middle, a palette on the right, or the command line.
@@ -347,8 +347,7 @@ store it as cue 3").
 
 The top of the palettes of the Programmer takes colours from the video:
 
-1. Pick the picture: any shader, video or MapLab output whose *Video router* is on (*Outputs* › *VideoRouter* ›
-   *Enable Router*).
+1. Pick the picture: the Clipview, any shader or video that runs, or a MapLab output whose *Video router* is on.
 2. *Colours from picture*: colour palettes *Picture 1*, *Picture 2* … of the colours the picture is made of now, the
    strongest first. A second click replaces them. Call them up on any lamps, store them into cues.
 3. *Follow picture*: the selected lamps (none selected: all) take the colour of the picture where they hang, live: from
@@ -359,7 +358,7 @@ The picture is read small (16 × 9): enough for its colours, cheap enough to run
 
 ## Mapping as lamps
 
-*Lamps for slices* in MapLab gives every slice a ProjectionZone lamp (see [Virtual fixtures](Output-and-Devices.md#virtual-fixtures)).
+*Lamps for all slices* in MapLab gives every slice a ProjectionZone lamp (see [Virtual fixtures](Output-and-Devices.md#virtual-fixtures)).
 Its channels act on the slice:
 
 | Channel | On the slice |
@@ -396,9 +395,8 @@ Now palettes, cues, executors, the Phaser and the Art-Net mapping of a console m
 ## Tempo to lighting desks
 
 VibeVJ's own desk follows the timeline anyway. A lighting desk of its own (grandMA, Daslight, ChamSys, a Wolfmix) or a
-program like Resolume gets the tempo and the beats of the timeline from *TC* › *Tempo to lighting desks and Ableton
-Link* ([Timeline](Timeline.md#tempo-to-lighting-desks-and-ableton-link)); the DJ Watch program sends those of a deck
-(tab *Send BPM*). The timeline follows the DJ ([ProlinkBridge](Output-and-Devices.md#prolink-cdjs), the audio
+program like Resolume gets the tempo and the beats of the timeline from *TC* › *Send* ([Timeline](Timeline.md#tempo-to-lighting-desks-and-ableton-link)); the DJ Watch program sends those of a deck
+(tab *Outputs*). The timeline follows the DJ ([ProlinkBridge](Output-and-Devices.md#prolink-cdjs), the audio
 analysis), so the light runs at the tempo of the music, on the beat.
 
 Pick the target, enter the address of the desk, turn on *Send*, press *Send test* and look at the desk.
@@ -461,7 +459,7 @@ Ableton Link is the better way.
 
 ### Which deck gives the tempo
 
-The timeline follows one deck: *Tempo from* in the settings of the generator
+The timeline follows one deck: *Tempo from* in the generator
 [ProlinkBridge](Output-and-Devices.md#prolink-cdjs). *Auto* takes the tempo master deck, else the deck that is on air
 and playing, else a playing one; with CDJs and Denon players together the master that is also live wins. Or a fixed
 deck 1-6. The deck that gives the tempo shows a green *Send BPM* chip in the deck view (Prolink Decks, DJ Watch).

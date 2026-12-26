@@ -1,0 +1,268 @@
+// ============================================================================
+// team_projects.shio — the projects of a team app (the L300 app): their devices, 3D models, pictures and videos
+//
+// The address is the one of "Announce" of the web remote (engine/webremote/announce.shio): the secret address of the
+// person in the app. VibeVJ reads there and saves devices (engine/stage/stage_device.shio), nothing else, and only as
+// long as the app lets it (a switch next to the address in the app).
+//
+//   GET <address>/projekte                      {projects: [{id, name, kind, status, picture (etag or None),
+//                                               save (1: the person may save devices there),
+//                                               counts: {device, model, image, video}}]}
+//   GET <address>/projekte/<id>                 {id, name, access (0: the person may not open the folder), more,
+//                                               files: [{id, name, dir, kind (device | model | material | image | video), size, mtime,
+//                                               etag, device: {name, leds, strips, animations} of a device}]}
+//   GET <address>/projekte/<id>/datei/<file>    the file
+//   GET <address>/projekte/<id>/bild/<file>     a small picture of it (<file> 0 or none: of the project)
+//   PUT <address>/projekte/<id>/geraet?name=    a device into the project, the .vibevj file as the body: {id, file, etag}, 409 when there is
+//                                               one of that name (&replace=1 takes its place), 422 with {error} when it cannot be saved
+//   403: this is switched off in the app, 410: the address does not exist any more
+//
+// A file is loaded into the cache folder of this computer first (team_projects_cache_path: one folder per version, so a
+// new version is loaded again), where its preview is made. Taken into a show it is copied into the assets, below
+// assets/<Stage | Textures | Videos>/L300/<project>/: a project of VibeVJ names it relative to the app, like every asset.
+// configs/team_projects.json knows which version each copy is, for "Newer version".
+//
+// No UI and no state: the functions wait for the network, so they are called from a thread
+// (src/menu/assetbrowser/team_projects_menu.shio). Test: _testing/team_projects.shio
+// ============================================================================
+
+import curl;
+
+TEAM_PROJECTS_NAME = "L300";                    //what the app is called, also the folder in the assets
+TEAM_PROJECTS_CONFIG = "configs/team_projects.json";
+TEAM_PROJECTS_TIMEOUT_MS = 20000;               //a list or a small picture
+TEAM_PROJECTS_FILE_TIMEOUT_MS = 1800000;        //a file: a long video over a slow line
+TEAM_PROJECTS_MAX_FILE = 1500000000;            //bytes: a file goes through the memory once
+TEAM_PROJECTS_DIRS = [model = "assets/Stage", material = "assets/Stage", image = "assets/Textures", video = "assets/Videos"];
+
+def team_projects_material(file, all);
+
+//A name as a folder or file every system takes: no path, none of the characters Windows refuses, no dot or blank at the
+//end, not one of its device names
+team_projects_safe_name(name) {
+	out = "";
+	for(c : std.string(name ?? "")) {
+		bad = c < " " || "<>:\"/\\|?*".contains(c);
+		out += bad ? "_" : c;
+	}
+	out = out.strip();
+	for(out.ends(".") || out.ends(" "))
+		out = out.substr(0, out.size() - 1);
+	for(out.starts("."))
+		out = out.substr(1);
+	base = out.split(".")[0].lowercase();
+	devices = [con = 1, prn = 1, aux = 1, nul = 1, com1 = 1, com2 = 1, com3 = 1, com4 = 1, lpt1 = 1, lpt2 = 1, lpt3 = 1];
+	if(out == "" || devices.has(base))
+		out = "_" + out;
+	return out;
+}
+
+//Where a file of a project goes in the assets
+team_projects_asset_path(project_name, file) {
+	path = TEAM_PROJECTS_DIRS[file.kind] + "/" + TEAM_PROJECTS_NAME + "/" + team_projects_safe_name(project_name);
+	for(part : std.string(file.dir ?? "").split("/")) {
+		if(part.strip() != "")
+			path += "/" + team_projects_safe_name(part);
+	}
+	return path + "/" + team_projects_safe_name(file.name);
+}
+
+TEAM_PROJECTS_CACHE = "";                       //"": the cache folder of VibeVJ on this computer (a test sets its own)
+team_projects_cache_root() {
+	if(TEAM_PROJECTS_CACHE != "")
+		return TEAM_PROJECTS_CACHE;
+	return std.string(std.local_app_cache("VibeVJ", "team_projects")).replace("\\", "/");
+}
+
+//The version of a file as a part of a path
+team_projects_version(file) {
+	return std.string(file.id) + "_" + team_projects_safe_name(std.string(file.etag ?? "").replace("\"", ""));
+}
+
+team_projects_cache_path(file) {
+	return team_projects_cache_root() + "/files/" + team_projects_version(file) + "/" + team_projects_safe_name(file.name);
+}
+
+//What to tell for an HTTP code, "" when it is fine
+team_projects_problem(code) {
+	if(code >= 200 && code < 300)
+		return "";
+	if(code == 403)
+		return "The app does not let VibeVJ work with your projects. In the " + TEAM_PROJECTS_NAME + " app, open Einstellungen › VibeVJ and switch on „VibeVJ darf mit deinen Projekten arbeiten“.";
+	if(code == 410)
+		return "This address does not exist any more. Copy the new one from the " + TEAM_PROJECTS_NAME + " app (Einstellungen › VibeVJ) into Devices › Network › Web remote › Pairing and controls › Announce.";
+	if(code == 404)
+		return "Not found. It was removed in the app, or the app is older than this VibeVJ.";
+	if(code == 429)
+		return "Too many requests. Try again in a few minutes.";
+	if(code == 0)
+		return "No answer. Is this computer on the internet?";
+	return "The app answered with an error (" + code + ").";
+}
+
+//GET address + path as JSON: [ok, data, error]
+team_projects_get(address, path) {
+	code = 0;
+	data = None;
+	try {
+		c = curl.curl();
+		r = c.request("GET", address + "/projekte" + path, "", ["Accept" = "application/json"], TEAM_PROJECTS_TIMEOUT_MS);
+		code = r ? std.int(r.http_code ?? 0) : 0;
+		if(code >= 200 && code < 300)
+			data = std.json(r.body);
+	}
+	catch(e) {
+		return [ok = false, data = None, error = "The answer of the app cannot be read: " + e];
+	}
+	problem = team_projects_problem(code);
+	if(problem == "" && (!std.is_json(data) || !(data.has("projects") || data.has("files"))))
+		problem = "This is no answer of the " + TEAM_PROJECTS_NAME + " app.";
+	return [ok = problem == "", data = data, error = problem];
+}
+
+//GET address + path into the file dest, written under another name first: a file that is there is whole. "" when fine
+team_projects_download(address, path, dest, timeout_ms) {
+	try {
+		c = curl.curl();
+		r = c.request("GET", address + "/projekte" + path, "", std.json(), timeout_ms, true);
+		problem = team_projects_problem(r ? std.int(r.http_code ?? 0) : 0);
+		if(problem != "")
+			return problem;
+		fileio.mkdir(fileio.file_dir(dest));
+		part = dest + ".part";
+		if(!fileio.write_file(part, r.body))
+			return "Cannot write " + dest;
+		fileio.move(part, dest);
+	}
+	catch(e) {
+		return "Cannot load " + fileio.file_name(dest) + ": " + e;
+	}
+	return "";
+}
+
+//A file of a project in the cache: loaded when it is not there. all: the files of the project, for the colours (.mtl) of
+//an .obj, which go next to it. [path, error]
+team_projects_fetch(address, project_id, file, all) {
+	path = team_projects_cache_path(file);
+	if(file.size > TEAM_PROJECTS_MAX_FILE)
+		return [path = path, error = file.name + " is too big to load from here (more than 1.5 GB)."];
+	if(!fileio.is_file(path)) {
+		mtl = team_projects_material(file, all);
+		if(mtl)
+			team_projects_download(address, "/" + project_id + "/datei/" + mtl.id, fileio.file_dir(path) + "/" + team_projects_safe_name(mtl.name), TEAM_PROJECTS_TIMEOUT_MS);
+		error = team_projects_download(address, "/" + project_id + "/datei/" + file.id, path, TEAM_PROJECTS_FILE_TIMEOUT_MS);
+		if(error != "")
+			return [path = path, error = error];
+	}
+	return [path = path, error = ""];
+}
+
+//A name for the query of an address: all but letters, digits and -._~ as %XX of its UTF-8 bytes
+team_projects_query_text(text) {
+	src = std.buffer();
+	src.append(std.string(text));
+	hex = "0123456789ABCDEF";
+	out = "";
+	for(k = 0; k < src.size(); k++) {
+		v = src.read("u8", k);
+		if((v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 45 || v == 46 || v == 95 || v == 126)
+			out += src.string(k, 1);
+		else
+			out += "%" + hex.substr(std.int(v / 16), 1) + hex.substr(v % 16, 1);
+	}
+	return out;
+}
+
+//The device file path (.vibevj) into a project, called name: [ok, exists (there is one of that name: only with replace), error]
+team_projects_save_device(address, project_id, name, path, replace = false) {
+	code = 0;
+	said = "";
+	try {
+		c = curl.curl();
+		r = c.request("PUT", address + "/projekte/" + project_id + "/geraet?name=" + team_projects_query_text(name) + (replace ? "&replace=1" : ""),
+			fileio.read_file(path), ["Content-Type" = "application/octet-stream", "Accept" = "application/json"], TEAM_PROJECTS_FILE_TIMEOUT_MS);
+		code = r ? std.int(r.http_code ?? 0) : 0;
+		if(code == 422)
+			said = std.string(std.json(r.body).error ?? "");
+	}
+	catch(e) {
+		if(code == 0)
+			return [ok = false, exists = false, error = "Cannot save: " + e];
+	}
+	if(code == 409)
+		return [ok = false, exists = true, error = ""];
+	if(code == 413)
+		said = "The device is too big for the app.";
+	if(code == 404 || code == 405)
+		said = "The app cannot take devices yet, or the project is gone. It needs the L300 app 0.160 or newer.";
+	return [ok = code >= 200 && code < 300, exists = false, error = said != "" ? said : team_projects_problem(code)];
+}
+
+//The .mtl next to an .obj, None without one
+team_projects_material(file, all) {
+	if(fileio.file_ext(file.name).lowercase() != "obj")
+		return None;
+	want = (fileio.pure_name(file.name) + ".mtl").lowercase();
+	for(f : all) {
+		if(f.kind == "material" && f.dir == file.dir && f.name.lowercase() == want)
+			return f;
+	}
+	return None;
+}
+
+team_projects_config() {
+	try {
+		if(fileio.exists(TEAM_PROJECTS_CONFIG))
+			return fileio.read_json(TEAM_PROJECTS_CONFIG);
+	}
+	catch(e) {
+		std.warn("Team projects: cannot read " + TEAM_PROJECTS_CONFIG + ": " + e);
+	}
+	return std.json();
+}
+
+//Is the file in the assets: "" (no), "same", "older" (the app has a newer version). A device is no asset: it is unpacked
+team_projects_state(taken, project_name, file) {
+	if(file.kind == "device")
+		return "";
+	path = team_projects_asset_path(project_name, file);
+	if(!fileio.is_file(path))
+		return "";
+	return (taken[path] ?? "") == team_projects_version(file) ? "same" : "older";
+}
+
+//The cached file into the assets (over an older version). [path, error]
+team_projects_take(cached, project_name, file) {
+	dest = team_projects_asset_path(project_name, file);
+	try {
+		fileio.mkdir(fileio.file_dir(dest));
+		if(fileio.is_file(dest))
+			fileio.remove(dest);
+		fileio.copy(cached, dest);
+		//(the colours of an .obj, team_projects_fetch)
+		for(name : fileio.files(fileio.file_dir(cached), false)) {
+			if(fileio.file_ext(name).lowercase() != "mtl")
+				continue;
+			mtl = fileio.file_dir(dest) + "/" + fileio.file_name(name);
+			if(fileio.is_file(mtl))
+				fileio.remove(mtl);
+			fileio.copy(fileio.file_dir(cached) + "/" + fileio.file_name(name), mtl);
+		}
+		taken = team_projects_config();
+		taken[dest] = team_projects_version(file);
+		fileio.write_json(TEAM_PROJECTS_CONFIG, taken);
+	}
+	catch(e) {
+		return [path = dest, error = "Cannot copy it into the assets: " + e];
+	}
+	return [path = dest, error = ""];
+}
+
+//"1.4 MB"
+team_projects_size_text(bytes) {
+	unit = bytes >= 1000000000 ? [1000000000, " GB"] : [1000000, " MB"];
+	if(bytes < 1000000)
+		return std.string(std.int(math.max(1, math.round(bytes / 1000.0)))) + " KB";
+	tenths = std.int(math.round(bytes * 10.0 / unit[0]));
+	return std.string(std.int(tenths / 10)) + "." + std.string(tenths % 10) + unit[1];
+}

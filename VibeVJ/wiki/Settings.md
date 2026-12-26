@@ -87,7 +87,7 @@ The settings on the page *Appearance* are personal. They are not saved in the pr
 | Setting | What it does |
 |---|---|
 | *Interface size* | How big everything is drawn: a slider from 50 % to 200 %, on top of the scale of your system, and *Auto*. See [Interface size](#interface-size). |
-| *Accent colour* | The colour picker sets your highlight colour, used for links and selection. Violet at the start. |
+| *Accent colour* | The colour picker sets your highlight colour, used for links and selection. Violet at the start. Text on it turns black or white, whichever reads better. |
 | *Reset accent colour* | Sets the accent colour back to violet. |
 | *Depth* | How much sections and panels stand out: *Flat*, *Subtle* (the standard) or *Strong*. See [Depth](#depth). |
 | *Calm notches* | Where free notches show their grey edge: *Everywhere* (the standard) or *Clipview only*. |

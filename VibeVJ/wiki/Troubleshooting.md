@@ -196,12 +196,17 @@ More on [MIDI](MIDI.md).
    *Address*. Red lamps have a problem: point at them in the list to see which. *Highlight* lights the selected lamps
    to check the address.
 3. In *Devices* › *Fixtures*, check that the *Dim* sliders are not at 0.
-4. LEDMapper: the group needs a node; *Test* lights the selected segment white. A strip that shows wrong colours needs
-   another *Colours* order (many are *GRB*). A red segment shares its channels with something else (another segment,
+4. LEDMapper: the three steps at its top say what is missing, *Fix* repairs it; *Test* lights the selected segment. A
+   strip that shows wrong colours needs another *Colours* order (many are *GRB*): *Find the order…* asks what you see. A red segment shares its channels with something else (another segment,
    another LEDMapper or a lamp of the fixture setup): its settings say with what. Two senders on one channel flicker
    between their values.
 5. In *ArtnetSender*, pick the node in the list at the top. Values are sent once the node is found; move the slider
    again.
+6. A Phaser moves only the dimmers of moving heads, not pan and tilt (or not the colour): something sends those
+   channels above every Phaser. Pan, tilt and colour go to the last or highest sender, dimmers to the highest value, so
+   the dimmer still shows. Press *Clear* in the [Programmer](Lighting-Desk.md) (a value there wins until then), switch
+   off a cue stack that plays a cue with those channels, *Release* a group input. None of these but the group inputs is
+   saved: that is why a restart frees the lamps.
 
 ## The output stutters
 

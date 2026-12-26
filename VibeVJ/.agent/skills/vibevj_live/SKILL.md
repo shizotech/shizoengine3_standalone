@@ -85,7 +85,7 @@ under `attributes`, and since #96 (2026-10-24) only those that differ from the v
 
 The screen is made of view tabs (top bar), each split into areas; an area holds one view (Patchview, Clipview, ...),
 a split, a Tabview, or nothing (then it shows the picker "What goes here?"). `vibevj_describe_layout` reads it. These
-tools of the MCP server (MCP tab; "Allow changes" on, show mode off) change it as the mouse does, through the same code
+tools of the MCP server (sidebar, AI tab, MCP; "Allow changes" on, show mode off) change it as the mouse does, through the same code
 (#344, 2026-10-24): each action is one step of the undo history, and each returns the new layout (the answer of
 `vibevj_describe_layout`) with `result`: what was done, where things are now (`[tab, tab_name, path]`), `undo` (the
 step it made) and `changed`. A wrong argument is a tool error with the reason, and nothing changes.
@@ -127,6 +127,34 @@ the name or the place of a view tab in the top bar (0 = the first); empty = the 
   returns when it is done and the layout has settled. During an autosave or a project load the call waits (up to 2 min).
 - The in-app Chat does not have these tools (yet); it is an MCP client feature.
 
+# A show from a fixture list (the plan, #1001)
+
+What to build when the user gives a rig (a list of lamps, LEDs, screens) and asks for a show. The steps of each part
+are in the sections named.
+
+1. **The lamps:** `add_fixtures` per type (`import_gdtf` for a type that is missing), groups by what plays together
+   (moving heads left / right, pars front, LED bars), `arrange_fixtures`, `get_dmx_conflicts` (*The fixture setup*).
+2. **A Clipview** in the main area (`vibevj_set_area_view` {view: "Clipview"}, *Building a show* below).
+3. **Phasers in the Clipview**, one row per kind of thing they move, one clip per column with different effects:
+   a row for the movement of the moving heads (`@position`: Circle, Figure 8, Fan, ... per column), a row for the
+   gobos (their channel by label), a row for colour (`@color:<slot>`: Rainbow, two-colour waves), a row for the dimmers
+   (Chase, Sparkle, ...). A column is then a look of the whole rig; autoplay or the user changes it on the beat.
+4. **Video in the same Clipview:** the layers mix the clips (shaders, videos) for the LED screens; LED walls and strips
+   take the picture through a LEDMapper (*Phaser and LEDMapper*, `add_stage_screen`).
+5. **Projection mapping** that is more than one picture on one projector: a MapLab (`assets/Mapping/MapLab.asset`) in an
+   area next to the Clipview, as a second view in the same view tab. The input lists of MapLab, LEDMapper and shaders name every running picture themselves
+   (*Clipview*, *Plasma*, `picture_sources` in `engine/interfaces/videorouter.shio`, 2026-12-24); a clip or layer inside
+   the Clipview needs its video router (`...VideoRouter.Enable Router` 1 and `...VideoRouterName`). An empty MapLab has
+   the button *Start with one output*.
+6. **One colour for everything:** split the area of the Clipview (`vibevj_split_area`) and put a ColorSelector
+   (`assets/Generators/Utility/ColorSelector.asset`) beside it; its *Lamps* of a row colours a group directly, its RGB
+   outputs link into the colour controls of shaders.
+7. **Experiments** (AI image processing, interactive installations, cameras, sensors): a Patchview and its generators
+   linked node to node.
+
+Not a fixed recipe: the modules connect in many ways, pick what fits the rig and the music. Before you try lamps by
+hand, read *What covers a phaser* below: values you leave in the programmer or a test hold freeze the phasers.
+
 # Building a show (a Clipview from nothing)
 
 Found out by building one with an outside MCP client (2026-10-24). The paths are the ones a new Clipview gets;
@@ -135,6 +163,10 @@ Found out by building one with an outside MCP client (2026-10-24). The paths are
 1. **The first view.** An empty area is no generator: no generator query puts a view into it. Over MCP,
    `vibevj_set_area_view` {view: "Clipview"} does what a click on its tile in the picker ("What goes here?") does
    (see *The layout of the views* above). After that the Clipview is in the generator list.
+   A project with nothing in it shows the start screen instead of the picker (`engine/generators/start_screen.shio`,
+   2026-12-25): `picker` of `vibevj_describe_layout` lists its four starts (*VJ set*, *LED strips*, *Mapping*, *Light show*)
+   and the views, each with the place to click. A start is a template that already runs: the quickest way to a
+   set, open it as the user does (a click on its card, or its name in the section *Templates* of the Projects tab).
 2. **Clips:** query `add_item` of `<cv>` with `path` (the asset root, e.g.
    `assets/Shaders/Sources/3D/trance.glsl`), `row`, `col`. Rows and columns count from 0: row 0 is *Layer 1*, the top
    layer that gives the final picture, so backgrounds go in the lowest row and overlays above. `add_item` on a cell
@@ -150,8 +182,11 @@ Found out by building one with an outside MCP client (2026-10-24). The paths are
    an `//@rgb` colour `[[r, g, b]]`: a flat `[r, g, b]` is ignored without an error); the wiki page *Assets* lists them.
 3. **Layers** (controls of `<cv>`, `set_local_control`, `<r>` = row):
    - `layer_ctrls_<r>@BLEND`: index into the list `get_local_control` returns (0 No Blend, 1 Add, 2 Add Mask, 3 Mix,
-     4 Multiply, ...). A layer with *No Blend* covers everything below it; overlays need *Add* or *Mix*.
-   - `layer_ctrls_<r>@MIX` (0..1), `layer_ctrls_<r>@MASTER` (0..1).
+     4 Multiply, ...). A new layer starts with *Add* and MIX 1 (2026-12-25; before, and in older
+     projects, *No Blend*, which covers everything below it).
+   - `layer_ctrls_<r>@MIX` (0..1), `layer_ctrls_<r>@MASTER` (0..1). `layer_ctrls_<r>@SOLO` and `@BYPASS` (0 / 1): only
+     this layer / not this layer is seen, its clip runs on. For the whole set: `set_ctrls@SET MASTER` (0..1, the
+     brightness of the finished picture); `columns` of `get_target_status` has the names of the columns (2026-12-24).
    - `layer_ctrls_<r>@TRANSITION`: the fade in seconds (0..60, 0 = hard cut); `value: 2` is 2 s. The slider has a
      curve as envelope, so its handle stands further right than the value (fine steps for short fades). Builds before
      the fix of 2026-10-24 applied the curve to the sent value (2 gave 0.065 s, 11.77 gave 2 s): if `new_value` in the
@@ -170,11 +205,15 @@ Found out by building one with an outside MCP client (2026-10-24). The paths are
      or the first `input` / `iChannel0` of a shader) of every live clip whose input is 0 (off). New clips have 1 there:
      set it to 0 to use In. Nothing linked to In: an input at 0 stays empty (#374, 2026-10-28).
 4. **Start:** query `launch_clip` (`row`, `col`) or `launch_column` (`col`) of `<cv>`. `get_target_status` of `<cv>` has `live`: the
-   column of the live clip of each row (-1: none), to check it started (#359).
+   column of the live clip of each row (-1: none), to check it started (#359). A cell or column out of the grid answers
+   `ok: false` ("No such cell." / "No such column."), an empty cell "The cell is empty.". A clip with *Trigger* *Hold*
+   started this way stays live (nobody lets it go) until another clip of its row starts or the layer stops. Before
+   2026-12-06 `launch_clip` left the trigger of the clip pressed, and the user's next click on that clip did nothing.
 5. **Autoplay:** the beats per clip are on the layer generator `<cv>/layer_shader_<r>`, control
    `autoplay_settings_<r>@Autoplay` (a vector: `[32]`). Switch it on with `layer_autoplay_start_<r>@>>>` = 1 on `<cv>`
    (`@<<<` backwards, `layer_autoplay_random_<r>@RND`). It counts the beats of the timeline: it waits until *Play* in
-   the timeline bar runs (no query for it: the user presses Play or Space). Layers with different durations (16, 32,
+   the timeline bar runs (no query for it: the user presses Play or Space). A layer without a live clip starts one at
+   once (2026-12-24; before, it waited a whole duration first). Layers with different durations (16, 32,
    64 beats) give new combinations all the time.
 6. **Picture on a display:** the final picture of the Clipview is the generator `<cv>/composition_shader`; its controls
    `ctrls.ctrls.output_ctrls_monitor.output_ctrls_monitor@Outputs.Outputs.Monitor.monitor_select` (index into its
@@ -188,10 +227,15 @@ Found out by building one with an outside MCP client (2026-10-24). The paths are
 8. **Light in the show:** a Phaser (`assets/FixturesEffects/Phaser.asset`) is a clip like a shader. Put one per
    column into a free row and give each other quick effects (see *Phaser* below): the light changes with the columns
    and autoplay. The lamps must exist in the fixture setup first.
+   The live clips are saved too and run again after loading (2026-12-24).
 9. **Save:** `vibevj_save_project` with `name` the first time (a new project has none), without arguments after that.
    `vibevj_load_project` that answers "could not be loaded completely" (an error in a file of the project, 2026-11-10):
    the project is open **without a name** and its files are unchanged, so a save cannot write the half-loaded state
    over them. Read the reason in the answer and the Log; do not save it under the old name.
+10. **What to tell the user:** a right click on a clip has *Start*, *Rename…*, *Duplicate*, *Plays while held*, *Skipped by
+   autoplay* and *Delete*, one on the picture of a layer *Stop the layer*, *Rename…* and *Delete all clips of the layer*.
+   In an empty project *New here? Your first show, step by step* (also in Ctrl + K) leads through a first show;
+   *Picture to a display or projector* in Ctrl + K opens the list of the displays (2026-12-24).
 
 ## A show on the timeline (clips on lanes, #680)
 
@@ -234,8 +278,8 @@ has the live_path `timeline` (a query only it has goes there without a live_path
 | `send_test_timecode` | `time`, `rate`, `play`, `locate`, `speed` | MTC into the virtual MIDI device *Shizo Virtual MIDI* |
 | `send_test_clock` | `bpm`, `play`, `beat`, `off` | MIDI clock into the virtual MIDI device *Shizo Test Clock* |
 | `send_test_ltc` | `time`, `rate`, `play`, `reverse`, `off` | the LTC messages of the audio analysis, made here (no sound) |
-| `get_tempo_output` | | tempo to lighting desks and Ableton Link: `available`, `settings`, `status` (`sentBpm`, per target `on` / `ok` / `text` / `sent`, `scan`), `link` (the session) |
-| `set_tempo_output` | `target` (`link`, `osc`, `ma3`, `ma2`, `daslight`, `chamsys`, `os2l`), `on`, `ip`, `port`, `address`, `command`, `user`, `password`, `phase`, `start_stop` | one target; the popup shows it |
+| `get_tempo_output` | | tempo to lighting desks, LED controllers and Ableton Link: `available`, `settings`, `status` (`sentBpm`, per target `on` / `ok` / `text` / `sent`, `leds` = the controllers that listen, `scan`), `link` (the session) |
+| `set_tempo_output` | `target` (`link`, `leds`, `osc`, `ma3`, `ma2`, `daslight`, `chamsys`, `os2l`), `on`, `ip`, `port`, `address`, `command`, `user`, `password`, `phase`, `start_stop` | one target; the popup (*TC*, part *Send*) shows it. `leds` (LED controllers that run standalone and find VibeVJ by themselves) only has `on` |
 | `send_tempo_test` / `search_grandma2` | `target` / none | a test message (tempo once, or 8 beats at 120 BPM); the grandMA2 search (`status.scan`) |
 | `get_deck_timecode` | | timecode from the decks and TCNet (not the timeline): `available`, `settings`, `status` (`valid`, `text`, `time`, `deck`, `title`, `offset`, `listed`, `following`, per output `on` / `ok` / `text` / `sent`; `tcnet.receivers`), `tracks` (`unlisted`, `current`, `entries`) |
 | `set_deck_timecode` | `source` (`onair`, `master`, `deck`), `deck`, `rate`, `latency_ms`, `hold`, `artnet` / `ltc` / `mtc` / `tcnet` (0 / 1) and their fields as `artnet_ip`, `artnet_port`, `ltc_device`, `ltc_level_db`, `mtc_device`, `tcnet_layers`, `tcnet_name`, `tcnet_iface`, `tcnet_timecode` | the popups *Decks to timecode* and *TCNet* show it |
@@ -529,7 +573,8 @@ The wiki page *Assets* (sections *Shaders › Sound*, *Generators › Sources*, 
 - The DJ mixer (wiki *Output and devices › Mixer data*, 2026-11): `assets/Generators/Network/ProlinkBridge.asset` has
   `CROSSFADER` and per mixer channel the group `mixer_ch1` ... `mixer_ch4` with `FADER`, `VU`, `EQ LOW`, `EQ MID`,
   `EQ HIGH`, and `FADER` / `VU` of the channel of the deck it follows (Tempo from); `ProlinkDecks.asset` has `FADER`, `VU`, `EQ LOW/MID/HIGH`
-  in each `deck1` ... `deck4` group (pure outputs, 0 when the mixer sends none). Settings of both: `MIXER DATA`
+  in each `deck1` ... `deck4` group (pure outputs, 0 when the mixer sends none). `BASS OUT` of ProlinkBridge is 1 while the
+  bass is down on every channel that is heard; `LOOP` / `LOOP BEATS` there and `LOOP` per deck follow a running loop (2026-12). Settings of both: `MIXER DATA`
   (source Network card: the DJM bridge identity), `ENHANCED ON AIR`, `LIVE HOLD`. To try without a mixer: the tool
   `modules/shzmodule_prolink/test/fake_djm.cpp` with the card 127.0.0.1 (Linux).
 
@@ -562,6 +607,14 @@ also a vision model, or a cloud API) typed questions about the show and puts the
 - The key of a cloud API is not a control: `token` of `configs/director_api.json`, else the Chat's when the URL is the
   Chat's. `LOG` writes every decision as JSON lines to `<std.user_path()>/VibeVJ/director/`.
 - Tested without a model: `_testing/director.shio` (a mock server, the demo set of ProlinkBridge replayed).
+
+## What goes where (the Show view)
+
+`get_target_status` of a Show view (`assets/Views/Show.asset`, `vibevj_set_area_view` view "Show") is the shortest way to
+see whether a show is complete: `nodes` (`column` Pictures / Mix / Mapping / Outputs, `name`, `detail`, `state` on /
+idle / warn, `text`, `live_path`), `links` (pairs of indexes into `nodes`) and `checks` (`ok`, `text`). `warn` is a display without
+a picture, a mapping without an input or one that feeds nothing; a clip that is `idle` with "Hidden behind Layer 1" is
+covered by a layer with *No Blend*. It is worked out while the view is on screen or asked (2026-12-24).
 
 ## A CueList (the order of its cues)
 
@@ -644,12 +697,24 @@ Network › Web remote). Queries:
   `remove_web_remote_control` (`id`).
 - `add_web_remote_page` (`name`), `rename_web_remote_page` (`page`, `name`), `remove_web_remote_page` (`page`; the last
   page stays).
+- `set_web_remote_scan` (`on`): whether paired phones can send scans of the venue on the page `/scan` of the remote
+  (off by default, a setting of this computer; `get_web_remote` `scan`: `on`, `url`, `tools`). The scans themselves
+  are queries of the stage (below: *Scans made with a phone*).
 - `set_web_remote_preview` (`on`, `fps` 1-15, `width` 160/240/320/480/640, `quality` 20-95): the live preview, off by
   default, a setting of this computer. `preview.available` 0 (with `preview.error`): this build has no `nanogui.encode_jpeg`
   (an older nanogui module); then `/api/preview` answers 501 and the phones show no eye, the rest works.
 
 Facts an agent needs:
 
+- `announce` (`on`, `status`): VibeVJ tells a web address of the user that the remote is on (addresses, PIN, project;
+  `engine/webremote/announce.shio`, page *Pairing*). No query sets it, on purpose: it gives the PIN away, so only the
+  user pastes the address (2026-12-25).
+- The same address opens the projects of the L300 app in the Assets tab (wiki *Assets*, *Files from the L300 app*). There is no
+  query for it: what the user loaded there is in `assets/Stage/L300/<project>/` (also `Textures`, `Videos`) and goes onto
+  the stage like any other file (2026-12-25). The user saves devices there with *Save to L300…* in the Stage menu; an
+  agent uses files instead (`save_stage_device`, below).
+- The clips are tiles with pictures on the phone (`GET /api/clips`): made only while a phone shows them, one clip after
+  the other, so a slow VibeVJ (software rendering) needs a second a clip. No setting.
 - The pages are saved with the project (`web_remote.json`, format 2: `pages`; a format 1 file of #786 with one
   `controls` list opens as the page *Controls*); port, network, the paired phones and the preview settings are
   personal (`configs/web_remote.json`). The PIN is never given out over MCP: only the user pairs a phone.
@@ -861,6 +926,12 @@ Use the tool 'vibevj_fixture_setup(action, args)' for the lamps, groups and Art-
   LEDMapper, hanging on the object. On a LEDMapper itself: `add_path_segment` (`points` x, y, z, ... in the frame of
   `hangs_on`, `leds` or `leds_per_m`, `group_name`). The group's colours as any group's (`select` it, `set_stage_place`
   `color_source effect`).
+  A device as one file (2026-12-25): `save_stage_device` (`object`, `path` ending in .vibevj, `animations`: names of clips,
+  default the ones that run) writes the object with what hangs on it, its models, its LEDs and the view they take their
+  picture from; `load_stage_device` (`path`, `x`, `y`) puts it on the stage: files into `assets/*/Devices/<name>`, the LEDs
+  and animations into a new view tab. The same device again goes into the LEDMapper it is in already, with addresses
+  behind the first. `notes` of the answer say what is missing here. Animations go along only from a view linked into the
+  LEDMapper (a Clipview, a shader); it takes some seconds with several clips.
   LED walls and screens (#980): `add_stage_screen` (`type` led / screen, `x y z` = the middle of its bottom edge, `rz`,
   `screen` {cols, rows, panel_w, panel_h, panel_px, panel_py | width, height, depth, source, brightness}) returns its
   size and pixels (`screen.size`: the output it needs); `source` is the name of a video router that is on
@@ -875,6 +946,17 @@ Use the tool 'vibevj_fixture_setup(action, args)' for the lamps, groups and Art-
   `assets/Stage/Materials`; their preset ids are `user:<file name>` and `set_stage_object` `materials` takes them like
   `acrylic_opal`. To find floor points, read `world_box`
   (the floor is often its smallest axis before alignment) or ask the user to click them in the Stage menu.
+  Scans made with a phone (2026-11-16, `engine/stage/stage_scan.shio`, wiki Stage › *Scan the venue with a phone*): the
+  user films the room on the page `/scan` of the web remote (`set_web_remote_scan` `on` 1; you cannot film for them),
+  the pictures land in `assets/Stage/Scans/<name>/images`, VibeVJ builds `assets/Stage/Scans/<name>.ply` (COLMAP places
+  the pictures, the scan gets its floor at z 0, z up and metres from an assumed camera height of 1.5 m, Brush trains
+  the splats) and adds it to the stage. `list_stage_scans`: each scan with `state` (receiving, waiting, building with
+  `status` and `done` / `total`, done, error, stopped), `frames`, `result`, `object` (its id on the stage), `warning`
+  (e.g. only points: Brush did not run), and `tools` (`state` ready / missing / installing / error). An empty list
+  arrives as `{}`. `build_stage_scan` (`scan`, `quality` fast / normal / fine) builds one again from its pictures,
+  `stop_stage_scan` stops it, `install_stage_scan_tools` (`install` true only after the user agreed: about 150 MB)
+  installs COLMAP (a uv environment with pycolmap) and Brush. A build takes minutes: poll `list_stage_scans`, do not
+  wait in one call. The size is an estimate: `align_stage_scan` `measure` + `real` sets it from something the user knows.
 - Lamps without a node are red ("No node") and send nothing; the 3D view and the Phaser work anyway. Do not pick a
   node of a real rig unless the user asks: the lamps then really move.
 - Virtual lamps (#679): the type 'assets/Fixtures/Virtual/ProjectionZone.json' (a dimmer and a colour) needs no node and
@@ -916,9 +998,10 @@ Light and video as from a lighting console (#719, wiki page Lighting-Desk). MCP:
   playing). One undo step per call. The Programmer's *Timeline* button edits the same.
 - 'get_desk_state': palettes, stacks with their cues (number, name, fade, delay, trig, values, timeline_lanes) and what each plays,
   the selection. 'get_lamp_values' (fixtures: lamps or empty): what the controls of the lamps have now, 0 to 1.
-- The programmer wins over everything until 'clear'; 'clear' and 'off' give the lamps back what they had before.
+- The programmer wins over everything until 'clear' (also over every Phaser on pan, tilt and colour: see *What covers a
+  phaser*); 'clear' and 'off' give the lamps back what they had before. The programmer is not saved.
 - Virtual lamps are lamps of the desk: a MapLab slice (`ProjectionZone`: Dimmer, Colour, Pan, Tilt, Zoom, Rotate,
-  Strobe; *Lamps for slices* in MapLab makes them) and a shader (`Look`, read by the generator LampValues). One
+  Strobe; *Lamps for all slices* in MapLab makes them) and a shader (`Look`, read by the generator LampValues). One
   palette or cue moves light and video together: `all at color red` colours pars and slices.
 - Generators (assets/FixturesEffects): Programmer, Executors (faders of stacks and group masters, its controls
   `Master` / `Go` / `Back` / `Off` / `Flash` with the group `executor_<n>`), LampValues, CueTrigger (a cue when the clip
@@ -1048,23 +1131,64 @@ in 'get_fixture_values'.
 - Art-Net learn (Devices > Network > Art-Net) maps any control to a DMX channel of a console, like MIDI learn. It is the
   user's click; the mapping is saved with the control ("artnet" in controls.json: universe, channel, bits16).
 
+## Philips Hue (HueEntertainment, 2026-11-23)
+
+- `add_item` `assets/Generators/Network/HueEntertainment.asset`. Controls (`set_local_control`): `BRIDGE IP` (text, also
+  `ip:port`), `STREAM` 0 / 1, `SOURCE` (0 Picture, 1 Colours), `VERTICAL` (0 Height, 1 Depth), `BRIGHTNESS`,
+  `SATURATION` (0..2), `SMOOTHING` (0..0.95), `RATE`, per channel of the area `ch<n>.@COLOR.R` / `.G` / `.B` (the
+  sampled colour in Picture mode, the input in Colours mode).
+- `assets/Generators/Network/HueSwitch.asset`: on / off of any Hue light or plug (the Entertainment stream takes colour
+  lamps only). Controls: `BRIDGE IP`, `ALL`, `light_<id>@ON` per light of the bridge (`get_local_controls` lists them
+  after the pairing); status "<n> of <m> lights on". The fake bridge has three lights; its stdout shows
+  `lights=101 puts=<commands>`.
+- *Pair* (the user presses the button on the bridge first), *Find*, the area list and the picture list are plain
+  buttons / comboboxes, no controls: the user's clicks. A bridge with one area takes it by itself. The picture is a
+  video router by name (a shader: `...VideoRouter.Enable Router` 1 and `...VideoRouterName`).
+- Status: the first two labels of its window (`vibevj_debug_widgets`): "Streaming to <area> · <n> packets" / the error.
+- Without a bridge: `sh modules/shzmodule_hue/test/run.sh` builds `/tmp/hue_test_fake_bridge`; run it with
+  `--https-port 8443 --dtls-port 2100` (the asset streams to UDP 2100 of the bridge IP), `BRIDGE IP` `127.0.0.1:8443`.
+  Its stdout says once a second what arrived (`ch0=ffff/0000/0000` = 16 bit R/G/B).
+- `vibevj_debug_input` click does not open a dropdown combobox (a segmented one works); real input does
+  (`xdotool mousemove x y click 1` on the display of the app; Linux kit `app.sh click`).
+- A hidden sampler shader (`texture(input, v_uv)`, `pixel_readback`) over a video router picture gives the top row of
+  the picture first (checked with a red / green over blue test shader); the readback of the screen itself is bottom-up
+  (`perf_check.shio`). Programmer *Follow picture* and HueEntertainment read row 0 as the top.
+
 ## Phaser and LEDMapper (generators, through vibevj_query)
 
 - Phaser: 'list_targets' (lamps and the attributes they have: @position, @color:<slot>, or a channel label),
   'add_quick_effect' (Chase, Wave, Sparkle, Rainbow, Fade, Circle, Fan, Figure 8 over a target), 'add_phaser' (with
   blend: Priority, Highest, Add, Multiply, Lowest; shape for a position; color_mode and color_a / color_b for a colour),
-  'list_phasers' (with 'sent': what the lamps get with every phaser blended), 'remove_phaser', 'show_patch'.
+  'list_phasers' (with 'sent': what the lamps get with every phaser blended, and 'held_by': the lamps on which
+  something else covers the phaser, see below), 'remove_phaser', 'show_patch'.
   'add_cue_phaser' (stack, cue, level, blend, speed_master; #755): a phaser that plays a cue of the desk (its tracked
   values and its effect timeline) on the Phaser's clock, whether the stack plays or not; Level scales its dimmers.
   It runs with the timeline of VibeVJ like every phaser: Play has to run.
-- LEDMapper: 'get_layout', 'add_segment', 'set_group', 'select', 'set_test', 'add_lamps', 'list_presets',
-  'insert_preset', 'remove_selected'. Camera scan (#980): 'select' a segment or group, then 'scan_leds' (camera: the
+- **What covers a phaser** (#1001: a position phaser moved only the dimmers of moving heads, until a restart). Pan,
+  tilt, colour, gobos are LTP: what sends with the higher priority replaces the phaser's value. Dimmers are HTP: the
+  highest wins, so a phaser still shows on them. Above every phaser on LTP channels: the programmer of the desk (any
+  `pan` / `tilt` / colour left in it from a test, until `desk_command` 'clear'), a cue stack that plays a cue with those
+  channels (until 'off stack <name>'), a group input of the desk (until `release_group`), the test values of
+  `set_fixture_test` (until `clear_fixture_test`). None of these but the group inputs is saved, so a restart frees the
+  lamps. 'held_by' of 'list_phasers' names them per lamp, with how to let go: check it when a phaser does not move what
+  it should, and after testing lamps by hand clear what you set.
+- LEDMapper: 'get_layout' (with 'picture': where the picture is on the screen, x, y, w, h in pixels, and 'start' / 'end'
+  of each segment 0..1 of it, for a click with `vibevj_debug_input`), 'add_segment', 'set_group' and 'set_segment'
+  (the selected one; rgb_type GRB for most strips), 'select', 'set_test' (color White / Red / Green / Blue / Chase),
+  'add_lamps', 'list_presets', 'insert_preset', 'remove_selected'. 'add_segment' has the shapes line, curve, panel (two
+  corners) and ring (sides: 0 round, 4 a frame, 3 and 5 to 12 a polygon). After building a layout call 'check_leds': the
+  three steps (picture, layout, node) with what is missing; fix: 1 gives groups without a node one and moves what
+  overlaps ('use_free_address' does it for the selection). Strips by their type: 'list_strip_types', then 'set_segment'
+  strip (SK6812 RGBW, ...), per_m, length in metres (gives the LEDs), white RGB / RGBW / RGBWW (4 and 5 channels per LED),
+  white_mode, white_mix; 'add_strip_type' saves one of the user's own. 'set_power' (limit in watt, ma, volt) dims what is sent. Camera scan (#980): 'select' a segment or group, then 'scan_leds' (camera: the
   live_path of a Camera generator, or of any generator whose picture is a camera such as an NDI receiver; wait_ms per
   LED, 300; fit) lights one LED after the other and puts each where the camera sees it (shape "points"); it runs over
   frames: poll 'get_scan_status' (state dark / led / done / stopped, done, seen, result), 'stop_scan'. It sends to the
   real LEDs: only on the user's rig when they asked for it, the room dark. Checked without a camera with a shader whose
   picture is a moving dot as the camera (every LED found on its path).
-- MapLab: 'get_outputs' (per output: its effects, the guid of its LEDMapper, whether that maps what goes out) and
+- MapLab: 'get_slices' (place, size, warp corners, blend mode, opacity, lamp, selection of every slice; `view`: where 0, 0
+  of the mapping is on the screen and the zoom, for input tests), 'get_outputs' (per output: the place and size of its
+  frame, its effects, the guid of its LEDMapper, whether that maps what goes out) and
   'led_mapping' {index, action: open / close / remove}. The LED mapping of an output is a LEDMapper of its own (#755),
   over the projection area, fed with the end of the output's effects; it is a generator of its own, so its queries go
 

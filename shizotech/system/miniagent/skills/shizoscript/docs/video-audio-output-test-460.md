@@ -22,7 +22,7 @@ or as a comment on the PR.
 
 | File | What |
 |---|---|
-| `video_audio_device.cpp` | Two output devices instead of one: the main output and the pre-listen output (`cue` in the C++). Each is chosen by device name; the list comes from one miniaudio context of the system's backends, a device is opened by its id. Main: a missing device -> the default output plays (`fallback`); no device at all -> the null device, as in #773. Pre-listen: a missing device is waited for. While devices are open a thread looks at the list every 2 s and reopens a device that went or came back, also after miniaudio's "stopped" notification (unplugged) |
+| `video_audio_device.cpp` | Two output devices instead of one: the main output and the pre-listen output (`cue` in the C++). Each is chosen by device name; the list comes from one miniaudio context of the system's backends, a device is opened by its id. Main: a missing device -> the default output plays (`fallback`); no device at all -> the null device, as in #773. The null device that keeps the analysis while the output is retried runs in its own slot, so its callbacks are not counted as the real output; a device whose `ma_device_init` failed is not retired (miniaudio cleans up after the failure). Pre-listen: a missing device is waited for. While devices are open a thread looks at the list every 2 s and reopens a device that went or came back, also after miniaudio's "stopped" notification (unplugged). A device that starts but delivers no data callbacks is retried every 3 s, with the null device keeping the audio analysis running; a closed device is uninitialized (on CoreAudio the object stays alive for a late callback, then is freed after a 5 s grace) |
 | `video_audio.h/.cpp` | A source can go to the pre-listen output (`set_to_cue`): the main device then leaves it to the pre-listen device, without one it is mixed and dropped (in step, heard nowhere); never to the audio analysis. `take_peak()`: the highest peak since the last call |
 | `video_widget.cpp/.h` | `video.prelisten(on)` (save / load key `prelisten`), `video.audio_peak()`, `audio_error()` says why a clip on pre-listen is not heard |
 | `context_nano.cpp` | `nanogui.video_audio_devices()`, `video_audio_output([name])`, `video_audio_prelisten_output([name])`, `video_audio_status()`; icon names `volume_up`, `headphones` |
@@ -120,10 +120,17 @@ Put a video with music into a Patchview, *Options* › *Audio* on.
 
 ## Results
 
-### Windows (date)
+### Windows 2026-11-30 (MSVC)
 
-Machine, sound devices. Per phase: pass / fail, screenshots for anything wrong, bugs fixed during the test with their
-commit.
+Machine, sound devices: `_testing/video/audio_output_test.cpp` -> PASSED (0 failures). The machine lists 11 playback
+devices (Focusrite USB Audio, Voicemeeter inputs, NVIDIA S/PDIF) and plays on the default "Lautsprecher (Focusrite USB
+Audio)". Per phase: pass / fail, screenshots for anything wrong, bugs fixed during the test with their commit.
+
+### Linux 2026-11-30 (WSL, no sound card)
+
+`_testing/video/audio_output_test.cpp` -> PASSED (0 failures). 0 playback devices -> "No audio output device could be
+opened"; the clip is still mixed by the null device (the audio analysis), and the bus is retried. Real ALSA / PulseAudio
+outputs and macOS CoreAudio remain to be checked on those machines.
 
 ### macOS (date)
 

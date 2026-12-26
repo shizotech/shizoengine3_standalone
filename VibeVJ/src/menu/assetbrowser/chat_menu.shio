@@ -102,13 +102,45 @@ Re-evaluate the next actions in light of the new information.
 Resume the work and continue normally.
 )";
 
+//Colours of the chat (#1003): who wrote a message, and the background of the messages of the user
+CHAT_YOU_COLOR = eigen.vec4f(0.55, 0.75, 1.0, 1.0);
+CHAT_AGENT_COLOR = eigen.vec4f(0.75, 0.62, 1.0, 1.0);
+CHAT_DIM_COLOR = eigen.vec4f(0.61, 0.61, 0.63, 1.0);
+CHAT_ERROR_COLOR = eigen.vec4f(1.0, 0.45, 0.4, 1.0);
+CHAT_YOU_BACKGROUND = eigen.vec4f(0.16, 0.2, 0.27, 1.0);
+
+//GLFW key codes and the Shift bit of the modifiers: Enter sends, Shift+Enter is a new line
+CHAT_KEY_ENTER = 257;
+CHAT_KEY_KP_ENTER = 335;
+CHAT_MOD_SHIFT = 1;
+
+//How long the test request of Connect may take: on a wrong address the API client retries without end
+CHAT_CONNECT_TIMEOUT = 45000;
+
+//The Chat of the AI tab (#1003: the MCP tab next to it): an in-process miniagent on an OpenAI compatible API
 class chat_menu {
 	
 	managed area = None;
 	managed planner = None;
 	managed init_thread = None;
+	managed connect_thread = None;
+	managed connect_watch = None;
+	connect_test = None;    //the client of the test request of Connect while it runs
+	connect_done = false;
 	
 	prompt_buffer = "";
+	
+	//The chat view (build_chat_menu)
+	log_scroll = None;  //the scroll area of the messages
+	log_area = None;    //its content, one widget per message
+	prompt_box = None;  //what the user types
+	model_select = None;
+	
+	//Where the answer is written now: the kind of the block ("text", "reasoning", "tool") and its text area. A message
+	//of the user resets them, so the answer to it starts below it and not in the block of the answer before (#1003)
+	last_state = "";
+	last_chat_msg = None;
+	answer_started = false;
 	
 	__init__(parent) {
 		area = parent.widget().anchor(0);	
@@ -126,178 +158,317 @@ class chat_menu {
 		}
 	}
 	
+	//The saved settings of the API, empty values when there are none
+	saved_config() {
+		cfg = [url = "", token = "", name = "", max_tokens = "", max_running_agents = ""];
+		if(fileio.exists(CHAT_MENU_CONFIG_PATH)) {
+			try {
+				cfg.merge(fileio.read_json(CHAT_MENU_CONFIG_PATH));
+			}
+			catch(e) {}
+		}
+		return cfg;
+	}
+	
+	//A short text of the saved API for the start page: the address and the model
+	config_summary() {
+		cfg = saved_config();
+		text = std.string(cfg.url ?? "");
+		if(cfg.name)
+			text += "\nModel: " + std.string(cfg.name);
+		return text;
+	}
+	
+	//Runs try_connect() off the UI thread: the test request takes some seconds, and it froze the program for good on a
+	//wrong address (#1003). done(ok) runs on that thread afterwards; after CHAT_CONNECT_TIMEOUT the test is stopped
+	connect_async(url, token, name, done) {
+		connect_done = false;
+		connect_thread = std.thread([this, url, token, name, done]() {
+			ok = this.try_connect(url, token, name);
+			this.connect_done = true;
+			done(ok);
+		});
+		connect_thread.run();
+		connect_watch = std.thread([this]() {
+			end = std.millis() + CHAT_CONNECT_TIMEOUT;
+			for(!this.connect_done && std.millis() < end)
+				std.sleep(100);
+			if(!this.connect_done && this.connect_test)
+				this.connect_test.stop();
+		});
+		connect_watch.run();
+	}
+	
 	build_start_menu() {
 		config_area = area.widget().anchor(0).layout(nanogui.layout_vertical());
-		connect_btn = config_area.pushbutton("Connect");
-		connect_btn.on_click([this, config_area, connect_btn](){
+		config_area.label("AI chat").bold(true).font_size(18);
+		config_area.label("Uses the API that was set up last time:").wrap(true).text_color(CHAT_DIM_COLOR);
+		config_area.label(config_summary()).wrap(true);
+		connect_btn = config_area.pushbutton("Connect").tooltip("Checks the API with a short request, then opens the chat");
+		settings_btn = config_area.button("Change settings").icon(nanogui.icon("cog"));
+		status = config_area.label("").wrap(true).text_color(CHAT_ERROR_COLOR);
+		connect_btn.on_click([this, config_area, connect_btn, settings_btn, status](){
 			connect_btn.pushed(false);
 			connect_btn.enabled(false);
-			cfg = ModelConfig();
-			cfg.load(CHAT_MENU_CONFIG_PATH);
-			if(try_connect(cfg.url, cfg.token, cfg.name))
-				build_chat_menu();
-			else
-				build_config_menu();
+			settings_btn.enabled(false);
+			connect_btn.caption("Connecting…");
+			status.caption("");
+			cfg = this.saved_config();
+			this.connect_async(cfg.url, cfg.token, cfg.name, [this, config_area, connect_btn, settings_btn, status](ok){
+				if(ok) {
+					std.free(config_area);
+					this.build_chat_menu();
+					return;
+				}
+				connect_btn.caption("Connect");
+				connect_btn.enabled(true);
+				settings_btn.enabled(true);
+				status.caption("No answer from the API. Check the address, the token and the model in the settings (the console shows the error).");
+			});
+		});
+		settings_btn.on_click([this, config_area](){
 			std.free(config_area);
+			this.build_config_menu();
 		});
 	}
 	
 	build_config_menu() {
+		saved = saved_config();
 		config_area = area.widget().anchor(0).layout(nanogui.layout_vertical());
+		config_area.label("Connect to an AI").bold(true).font_size(18);
+		config_area.label("Any API that speaks the OpenAI chat format: a local vLLM or Ollama, or a service.").wrap(true).text_color(CHAT_DIM_COLOR);
 		
-		add_ctrl = [config_area](name, default_value) {
+		add_ctrl = [config_area](name, default_value, value, tip) {
 			div = config_area.widget().fixed_height(30).layout(nanogui.layout_horizontal());
-			div.label(name).anchor_left(0).anchor_top(0).anchor_bottom(0).fixed_width(75);
-			return div.textbox().anchor(0).anchor_left(75).placeholder(default_value);
+			div.label(name).anchor_left(0).anchor_top(0).anchor_bottom(0).fixed_width(110);
+			box = div.textbox().anchor(0).anchor_left(110).placeholder(default_value).tooltip(tip);
+			if(value)
+				box.value(std.string(value));
+			return box;
 		};
 		
-		api = add_ctrl("API", "https://shizotech.com/llm/v1");
-		auth = add_ctrl("Token", "sk-xxx");
-		model = add_ctrl("Model", "<can be empty>");
-		context_size = add_ctrl("Context Size", "<auto detect>");
-		max_running_agents = add_ctrl("Max Active Agents", -1);
+		api = add_ctrl("API", "https://shizotech.com/llm/v1", saved.url, "The address of the API, with or without /v1");
+		auth = add_ctrl("Token", "sk-xxx", saved.token, "The key of the API; empty for a local server without one");
+		model = add_ctrl("Model", "<can be empty>", saved.name, "Empty: the default model of the API. The chat lists the others to pick from");
+		context_size = add_ctrl("Context size", "<auto detect>", saved.max_tokens, "How many tokens the model takes at once");
+		max_running_agents = add_ctrl("Max active agents", -1, saved.max_running_agents, "How many agents may work at the same time; empty: no limit");
 		
 		connect_btn = config_area.pushbutton("Connect");
-		connect_btn.on_click([this, connect_btn, config_area, api, auth, model, context_size, max_running_agents](){
+		if(fileio.exists(CHAT_MENU_CONFIG_PATH)) {
+			cancel_btn = config_area.button("Cancel");
+			cancel_btn.on_click([this, config_area](){
+				std.free(config_area);
+				this.build_start_menu();
+			});
+		}
+		status = config_area.label("").wrap(true).text_color(CHAT_ERROR_COLOR);
+		connect_btn.on_click([this, connect_btn, config_area, status, api, auth, model, context_size, max_running_agents](){
 			connect_btn.pushed(false);
 			connect_btn.enabled(false);
-			if(this.try_connect(api.value(), auth.value(), model.value())) {
-				model_cfg = ModelConfig();
-				model_cfg.set(api.value(), auth.value(), model.value(), context_size.value(), max_running_agents.value());
-				model_cfg.save(CHAT_MENU_CONFIG_PATH);
-				std.free(config_area);
-				this.build_chat_menu();
-			}
-			else
+			connect_btn.caption("Connecting…");
+			status.caption("");
+			this.connect_async(api.value(), auth.value(), model.value(), [this, connect_btn, config_area, status, api, auth, model, context_size, max_running_agents](ok){
+				if(ok) {
+					model_cfg = ModelConfig();
+					model_cfg.set(api.value(), auth.value(), model.value(), context_size.value(), max_running_agents.value());
+					model_cfg.save(CHAT_MENU_CONFIG_PATH);
+					std.free(config_area);
+					this.build_chat_menu();
+					return;
+				}
+				connect_btn.caption("Connect");
 				connect_btn.enabled(true);
+				status.caption("No answer from the API. Check the address, the token and the model (the console shows the error).");
+			});
 		});
 	}
 	
 	build_chat_menu() {
-		chatarea = area.vscroll().scroll(1.0).anchor(0).anchor_bottom(175).content().layout(nanogui.layout_vertical());
-		current_type = area.textbox().editable(false).anchor_left(0).anchor_right(0).anchor_bottom(150).fixed_height(25);
-		prompt = area.textarea("").editable(true).anchor_left(0).anchor_right(100).anchor_bottom(0).fixed_height(150);
-		send_btn = area.button("Send").anchor_right(0).anchor_bottom(120).fixed_width(100).fixed_height(30);
-		stop_btn = area.button("Stop").anchor_right(0).anchor_bottom(90).fixed_width(100).fixed_height(30);
-		clear_btn = area.button("Clear").anchor_right(0).anchor_bottom(60).fixed_width(100).fixed_height(30);
-		effort_select = area.combobox().anchor_right(0).anchor_bottom(30).fixed_width(100).fixed_height(30).items(["Low", "Medium", "High"]);
-		effort_select.selected(2);
-		
 		cfg = ModelConfig();
 		cfg.load(CHAT_MENU_CONFIG_PATH);
 		
 		planner = miniagent(cfg, "adaptive"); 
 		planner.set_reasoning_effort("high");
 		planner.load_skill("vibevj"); //Preload skill so loading the tools doesnt cause a prefix cache reset
+		planner.on_action = [this](action) {
+			this.show_action(action);
+		};
 		
-		model_select = None;
+		chat_view = area.widget().anchor(0);
+		
+		//The bar at the top: the model, how hard it thinks, the settings
+		settings_btn = chat_view.button("").icon(nanogui.icon("cog")).anchor_right(0).anchor_top(0).fixed_width(30).fixed_height(28)
+			.tooltip("The settings of the API (address, token, model)");
+		effort_select = chat_view.combobox().anchor_right(34).anchor_top(0).fixed_width(110).fixed_height(28)
+			.items(["Effort: low", "Effort: medium", "Effort: high"]).tooltip("How hard the model thinks before it answers");
+		effort_select.selected(2);
 		
 		models = planner.get_models();
+		model_select = None;
 		if(models.data) {
 			model_list = [];
+			selected = 0;
 			for(i = 0; i < models.data.size(); i++) {
 				model_list.push_back(models.data[i].id);
+				if(models.data[i].id == cfg.name)
+					selected = i;
 			}
-			
-			model_select = area.combobox().anchor_right(0).anchor_bottom(0).fixed_width(100).fixed_height(30).items(model_list);
+			model_select = chat_view.combobox().anchor_left(0).anchor_right(148).anchor_top(0).fixed_height(28).items(model_list)
+				.tooltip("The model of the next message");
+			model_select.selected(selected);
 		}
+		else
+			chat_view.label(cfg.name ? "Model: " + cfg.name : "The default model of the API").text_color(CHAT_DIM_COLOR)
+				.anchor_left(4).anchor_right(148).anchor_top(0).fixed_height(28);
 		
-		//The planner takes the lower-case names, the list shows them in sentence case
-		efforts = ["low", "medium", "high"];
-		effort_select.on_change([planner, efforts](v, txt) {
-			planner.set_reasoning_effort(efforts[v]);
-		});
+		//The messages
+		log_scroll = chat_view.vscroll().anchor(0).anchor_top(32).anchor_bottom(152);
+		log_scroll.scroll(1.0); //stays at the bottom while the answer grows
+		log_area = log_scroll.content().layout(nanogui.layout_vertical());
+		log_area.label("Ask for a change of the show, for example \"make the background slowly pulse in blue\". The chat works on the generator you clicked last (the line below).").wrap(true).text_color(CHAT_DIM_COLOR);
 		
-		stop_btn.on_click([planner, send_btn](){
-			planner.stop();
-			send_btn.enabled(true);
-		});
+		//Status: working or ready, the generator in focus, what an agent over MCP did
+		status_line = chat_view.label("").text_color(CHAT_DIM_COLOR).anchor_left(2).anchor_right(0).anchor_bottom(126).fixed_height(22);
 		
-		clear_btn.on_click([planner, chatarea](){
-			planner.set_history(None);
-			chatarea.clear_children();
-		});
-		
-		send_btn.on_click([this, send_btn, prompt, chatarea, model_select]() {
-			
-			prompt_text = prompt.value();
-			prompt.value("");
-			try {
-				last_state = "";
-				last_chat_msg = None;
-				
-				new_user_msg = chatarea.textarea(prompt_text).wrap_text(true);
-				new_user_msg.fixed_height(140);
-				
-				if(!planner.running) {
-					if(model_select) {
-						planner.set_model(model_select.selected_text());
-					}
-					
-					planner.on_action = [&last_state, &last_chat_msg, chatarea](action) {
-						if(action.text) {
-							if(*last_state != "text")
-								*last_state = "text";
-								*last_chat_msg = chatarea.textarea().wrap_text(true);
-								std.cout("\n");
-							
-							stdfcol("white");
-							std.cout(action.text);
-							last_chat_msg.append(action.text);
-						}
-						
-						if(action.reasoning) {
-							if(*last_state != "reasoning")
-								*last_state = "reasoning";
-								*last_chat_msg = chatarea.collapsable("Thinking...").content().layout(nanogui.layout_vertical()).textarea().wrap_text(true);
-								std.cout("\n");
-							
-							stdfcol("yellow");
-							std.cout(action.reasoning);
-							last_chat_msg.append(action.reasoning);
-						}
-						
-						if(action.tool) {
-							if(*last_state != "tool")
-								*last_state = "tool";
-								*last_chat_msg = chatarea.collapsable(action.tool.name + "() " + (action.tool.args.has("path") ? "> " + action.tool.args.path : "")).content().layout(nanogui.layout_vertical()).textarea().wrap_text(true);
-								tool_arg_str = std.string(action.tool.args);
-								tool_arg_str = tool_arg_str.strip();
-								last_chat_msg.append(tool_arg_str);
-								std.cout("\n\n");
-								
-							stdfcol("yellow");
-							std.cout("[TOOL] ");
-							stdfcol("magenta");
-							std.cout(action.tool.name + "()", action.tool.args.has("path") ? "> " + action.tool.args.path : "", "\n");
-							stdfcol("white");
-						}
-					};
-				
-					planner.env.focus_path = [];
-				}
-				
-				std.thread(this.run_planner).run(prompt_text);
-				
-				if(last_chat_msg)
-					last_chat_msg.append("\n");
-				
+		//What the user types: Enter sends, Shift+Enter is a new line
+		prompt_box = chat_view.textarea("").editable(true).wrap_text(true).anchor_left(0).anchor_right(0).anchor_bottom(34).fixed_height(90)
+			.tooltip("Enter sends, Shift+Enter starts a new line");
+		prompt_box.on_keyboard([this](key, scancode, action, mods) {
+			if((key == CHAT_KEY_ENTER || key == CHAT_KEY_KP_ENTER) && !(mods & CHAT_MOD_SHIFT)) {
+				if(action == 1)
+					this.send();
+				return true;
 			}
-			catch(e) {}
+			return this.prompt_box.keyboard_default(key, scancode, action, mods);
+		});
+		
+		clear_btn = chat_view.button("Clear").icon(nanogui.icon("trash_alt")).anchor_left(0).anchor_bottom(0).fixed_width(80).fixed_height(30)
+			.tooltip("Empties the chat; the agent forgets it");
+		stop_btn = chat_view.button("Stop").icon(nanogui.icon("stop")).anchor_right(94).anchor_bottom(0).fixed_width(80).fixed_height(30)
+			.tooltip("Stops the answer");
+		send_btn = chat_view.button("Send").icon(nanogui.icon("arrow_right")).anchor_right(0).anchor_bottom(0).fixed_width(90).fixed_height(30)
+			.tooltip("Sends the message (Enter). While the agent works it takes the message into the running task");
+		
+		//The planner takes the lower-case names
+		efforts = ["low", "medium", "high"];
+		effort_select.on_change([this, efforts](v, txt) {
+			this.planner.set_reasoning_effort(efforts[v]);
+		});
+		
+		stop_btn.on_click([this](){
+			this.planner.stop();
+		});
+		
+		clear_btn.on_click([this](){
+			this.planner.set_history(None);
+			this.log_area.clear_children();
+			this.last_state = "";
+			this.last_chat_msg = None;
+			this.answer_started = false;
+		});
+		
+		send_btn.on_click([this]() {
+			this.send();
+		});
+		
+		settings_btn.on_click([this, chat_view](){
+			if(this.planner.running)
+				this.planner.stop();
+			std.free(chat_view);
+			this.build_config_menu();
 		});
 		
 		engine = std.global("engine");
 
-		current_type.on_draw([engine, current_type](){
-			text = "Focus on:    <click anywhere to focus>";
+		status_line.on_draw([this, engine, status_line, stop_btn](){
+			running = this.planner && this.planner.running;
+			stop_btn.enabled(running ? true : false);
+			text = running ? "Working…" : "Ready";
 			if(engine.ai_last_interface)
-				text = "Focus on:    " + fileio.file_name(engine.ai_last_interface.target.get_relative_path());
+				text += "   ·   Focus: " + fileio.file_name(engine.ai_last_interface.target.get_relative_path());
+			else
+				text += "   ·   Focus: click a generator";
 			//Another agent (MCP client) changed something: show it, both may control the same generators
 			other = ai_activity_text("chat");
 			if(other)
-				text += "    |    " + other;
-			current_type.value(text);
+				text += "   ·   " + other;
+			if(status_line.caption() != text)
+				status_line.caption(text);
 		});
+	}
+	
+	//The header of a message ("You", "Agent")
+	add_header(who, color) {
+		log_area.label(who).bold(true).text_color(color);
+	}
+	
+	//Sends what is typed: a new task, or more information for the running one (run_planner)
+	send() {
+		text = std.string(prompt_box.value() ?? "").strip();
+		if(!text)
+			return;
+		prompt_box.value("");
+		try {
+			add_header("You", CHAT_YOU_COLOR);
+			log_area.textarea(text).wrap_text(true).editable(false).background_color(CHAT_YOU_BACKGROUND);
+			last_state = "";
+			last_chat_msg = None;
+			answer_started = false;
+			
+			if(!planner.running) {
+				if(model_select)
+					planner.set_model(model_select.selected_text());
+				planner.env.focus_path = [];
+			}
+			
+			std.thread(this.run_planner).run(text);
+			log_scroll.scroll(1.0);
+		}
+		catch(e) {}
+	}
+	
+	//One step of the agent (planner.on_action, on the thread of the agent): text, thinking or a tool call
+	show_action(action) {
+		if(!answer_started) {
+			answer_started = true;
+			add_header("Agent", CHAT_AGENT_COLOR);
+		}
+		
+		if(action.text) {
+			if(last_state != "text") {
+				last_state = "text";
+				last_chat_msg = log_area.textarea().wrap_text(true).editable(false);
+				std.cout("\n");
+			}
+			stdfcol("white");
+			std.cout(action.text);
+			last_chat_msg.append(action.text);
+		}
+		
+		if(action.reasoning) {
+			if(last_state != "reasoning") {
+				last_state = "reasoning";
+				last_chat_msg = log_area.collapsable("Thinking…").content().layout(nanogui.layout_vertical()).textarea().wrap_text(true).editable(false);
+				std.cout("\n");
+			}
+			stdfcol("yellow");
+			std.cout(action.reasoning);
+			last_chat_msg.append(action.reasoning);
+		}
+		
+		if(action.tool) {
+			//Every call a block of its own
+			last_state = "tool";
+			title = "Tool: " + action.tool.name + "()" + (action.tool.args.has("path") ? "  " + action.tool.args.path : "");
+			last_chat_msg = log_area.collapsable(title).content().layout(nanogui.layout_vertical()).textarea().wrap_text(true).editable(false);
+			last_chat_msg.append(std.string(action.tool.args).strip());
+			std.cout("\n\n");
+			stdfcol("yellow");
+			std.cout("[TOOL] ");
+			stdfcol("magenta");
+			std.cout(action.tool.name + "()", action.tool.args.has("path") ? "> " + action.tool.args.path : "", "\n");
+			stdfcol("white");
+		}
 	}
 	
 	run_planner(prompt) {
@@ -332,6 +503,7 @@ class chat_menu {
 		try {			
 			//Test the api once
 			gpt = generic_agent(api, model, None, token);
+			connect_test = gpt;
 			gpt.on_reason = [](txt) {
 				std.cout(txt);
 			};
@@ -340,6 +512,7 @@ class chat_menu {
 			};
 			std.cout("\n\n");
 			test_result = gpt.text("This is a system test.\nAnswer with 'hello world'.\nDo not write anything else.");
+			connect_test = None;
 			std.cout("\n\n");
 			std.sleep(500);
 			if(!test_result)
@@ -353,7 +526,9 @@ class chat_menu {
 			std.cout("online.\n\n");
 			return true;
 		}
-		catch(e) {}
+		catch(e) {
+			std.warn("Chat: the test of the API failed: " + std.string(e));
+		}
 		
 		return false;
 	}

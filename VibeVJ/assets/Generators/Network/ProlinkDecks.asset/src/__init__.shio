@@ -1,16 +1,21 @@
 // ProlinkDecks generator
-// Deck view of the CDJs like ShowKontrol and the CDJ-3000, drawn in the Shizo UI: per deck a panel with the player
-// number, artwork, title, artist, the BPM (in a light box on the tempo master), tempo, time (big, with the tenths
-// smaller), Master / Send BPM / Sync / MT / key chips, the player model and the preview waveform of the whole track,
-// below them the scrolling detail waveforms with beat grid, cues, loops and the phrases of rekordbox (Intro, Break,
-// Buildup, Drop, Outro ... as a colored band at the bottom, if the track was analysed; a rising stretch at the end of a
-// break before a drop is detected from the waveform as Buildup). The part already played is drawn at half brightness,
-// in the lanes and the previews.
-// A live deck (heard in the room) gets a ring in the Shizo `live` colour around its panel and lane and a chamfered "Live"
-// badge, like a playing clip in the Clipview. Live = the channel is open on the DJM (On Air) when a mixer is on the
-// network (several decks while a mix runs); without a mixer nothing tells it, so then the playing tempo master is live,
-// or the only deck that plays (compute_live()). MT chip: key lock (master tempo) where the player reports it (keyLock,
-// Denon players; Pioneer players do not send it).
+// Deck view of the CDJs like ShowKontrol and the CDJ-3000, drawn in the Shizo UI. Every fact stands in one place:
+// per deck a panel with the player number, artwork, title and the BPM; key and artist with the tempo; beats, phrase and
+// cue countdown with the time; then the preview waveform of the whole track. Below the panels the scrolling detail
+// waveforms over the full width, with beat grid, cues, loops and the phrases of rekordbox (Intro, Break, Buildup, Drop,
+// Outro ... as a colored band at the bottom, if the track was analysed; a rising stretch at the end of a break before a
+// drop is detected from the waveform as Buildup). The part already played is drawn at half brightness, in the lanes and
+// the previews.
+// Two marks: a live deck (heard in the room) has a ring in the Shizo `live` colour around its panel and lane and its
+// number on the same fill; the tempo master has its BPM in a light box. Live = the channel is open on the DJM (On Air)
+// when a mixer is on the network (several decks while a mix runs); without a mixer nothing tells it, so then the playing
+// tempo master is live, or the only deck that plays (compute_live()). Chips only for what is not always there: Send BPM,
+// Loop with its length in beats (a running loop is marked in the lane too), Sync, MT (key lock / master tempo, where the
+// player reports it: CDJ-3000 generation and Denon players). The key is the one that sounds: "8A > 10A" with key shift.
+// Drawing: decks.glsl draws the waveforms every frame. The texts, the previews' phrases and cues and the history lie in a
+// texture of their own (`texts`, a hidden shader) that is drawn again only when one of them changes (texts_state()): with
+// all of it drawn every frame the view took 5 to 10 ms of script time per frame (2026-12-25). Per frame come only the cues
+// and phrases that move with the waveform, the fader bars and the live rings (draw_moving()).
 // Settings: DECKS (AUTO = one lane per player that is there, up to 6, or 1-6 fixed; five and six decks put the panels in
 // two rows of three), LAYOUT (panels + lanes, or
 // compact lanes with the infos in each lane), PLAYHEAD (how much of the past is visible), OVERVIEW
@@ -24,7 +29,8 @@
 // The view is a routable video output (OUT), and every deck has controls for effects:
 // BPM, BEAT, LOW / MID / HIGH (bass, mids, highs of the waveform at the playhead), PROGRESS,
 // CUE RAMP, PLAYING, ON AIR, PHRASE RAMP (0 at the start of the current phrase .. 1 at its end),
-// BUILDUP (0 .. 1 through a buildup, 0 otherwise) and DROP (1 while a drop plays); sections Deck 1 .. Deck 6. From the
+// BUILDUP (0 .. 1 through a buildup, 0 otherwise), DROP (1 while a drop plays) and LOOP (1 while a loop runs); sections
+// Deck 1 .. Deck 6. From the
 // DJ mixer FADER, VU and EQ LOW / MID / HIGH of the deck's channel (Pioneer DJM with Mixer data on, Denon mixers:
 // fader). With a mixer that sends its faders, a thin bar at the left edge of each lane shows the channel fader; a deck
 // that seems to play on another channel than its own gets a "Channel n?" hint (prolink device.mixer().hint).
@@ -43,6 +49,8 @@ using nanogui;
 managed device = None;
 
 shader = None;
+texts = None;           // hidden shader: the texts of the view as a texture (draw_texts), input "texts" of decks.glsl
+texts_key = "";         // what `texts` shows (texts_state())
 ctrl_out = None;
 status = None;
 source = None;
@@ -75,11 +83,10 @@ time_ctrl = None;
 mixer_data = None;     // settings: DJM mixer data (bridge identity), enhanced on air, its hold time (as in ProlinkBridge)
 enhanced = None;
 live_hold = None;
-mixer_section = [];
 sent_mixer = -1;       // value last sent to the session, -1 = nothing yet (sent only when on, or after a change)
 sent_enhanced = -1;
 sent_hold = -1.0;
-mixer_info = None;     // device.mixer() of this frame
+mixer_info = None;     // device.mixer(), every LOOK_MS
 
 // Shizo UI tokens (design/tokens.json, version 0.3.0) for the chrome of the view: texts, badges, separators. The same
 // values as UI_* in decks.glsl. The content (waveforms, beat grid, cues, loops, phrases) keeps the colours of the STYLE.
@@ -104,10 +111,15 @@ ui_px = 1.0;            // one design pixel in output pixels (output height / 10
 MIN_BADGE = 11;         // smallest font size of the badges and the history in output pixels (flat strips)
 
 // Content colours of the current STYLE (apply_style), for the shader uniforms and the overlay
-P = [];
+P = None;
+phrase_colors = std.json(); // phrase group -> colour in this style, filled by phrase_color()
 accent3 = UI_ACCENT;    // VibeVJ accent (theme), read every few seconds
 accent_frames = 0;
 theme_widget = None;
+LOOK_MS = 250.0;      // how often update() looks for players and mixers that were not there
+look_ms = -100000.0;
+ctrl_idle = [false, false, false, false, false, false]; // the values of a deck that is not there are set to 0 once
+style_size = [x = 0, y = 0]; // output size the style uniforms were set for
 
 // History of played tracks (prolink module: a track counts when it is now playing, or with the rule "Audible 30 s" once it
 // was heard for 30 s; History rule / Now playing / Write playlist set device.history_options())
@@ -139,7 +151,7 @@ art_ready = [];       // per deck: [path, tid] of a written file waiting to be l
 art_dir = "";
 art_serial = 0;       // the files alternate, so a file is never rewritten while the texture reads it
 art_rects = [];
-L = [top = 0.0, info_w = 0.0, right_w = 0.0, pbar = 0.0, scale = 1.0, compact = false, hist_w = 0.0, hist_full = 0.0,
+L = [top = 0.0, info_w = 0.0, pbar = 0.0, scale = 1.0, compact = false, hist_w = 0.0, hist_full = 0.0,
 	u = 1.0, pad_w = 0.0, span = 8.0, head = 0.42];  // u: design scale (design_scale()), pad_w: outer margin,
 	// span: seconds across a lane, head: text part of a panel
 
@@ -160,7 +172,10 @@ lan_status_ms = -100000.0;
 // standalone_ui() hides them here, and the deck values that only make sense for links in VibeVJ
 connection_ui = true;
 hist_section = None;
-deck_sections = [];
+values_section = None;
+picture_section = None;
+mixer_group = None;
+view_settings = None;
 
 SOURCE_USB = 0;
 SOURCE_DEMO = 1;
@@ -189,8 +204,7 @@ PANELS_TOP = 0.30;      // height of the panel row
 PANELS_TWO_ROWS = 1.4;  // two rows of panels (five, six decks): the panel area is this much higher
 HEAD_TWO_ROWS = 0.52;   // and the text part takes more of each panel
 PANEL_HEAD_MIN = 70;    // the text part of a panel gets at least this many output pixels (three rows in flat strips)
-PANELS_LEFT = 0.045;    // lane margin left in the panel layout (deck number)
-PANELS_RIGHT = 0.06;    // lane margin right in the panel layout (BPM, pitch)
+PANELS_LEFT = 0.03;     // lane margin left in the panel layout (deck number)
 COMPACT_INFO = 0.19;    // info column of a compact lane (scaled with TEXT SIZE)
 // The widths above are for 1920 x 1080; wider outputs and flat strips keep the same pixel widths and give the room to
 // the waveforms, higher ones (4K) scale them up, narrower ones (Custom, Fit window) down: design_scale()
@@ -214,6 +228,7 @@ OUTPUT_H_MIN = 120;
 OUTPUT_H_MAX = 4320;
 OUTPUT_SETTLE = 15;     // frames a Custom / Fit window size has to stay the same before the render target is resized
 PREVIEW_RESERVE = 34;   // room under the view in the generator window: zoom bar and spacing
+PREVIEW_RESERVE_STANDALONE = 72; // and the line "View" under it
 PREVIEW_MIN_H = 110;
 ZOOM_DEFAULT = 8.0;      // RST
 ZOOM_MIN = 1.0;
@@ -254,11 +269,18 @@ open_device() {
 	open_card = card_text.value();
 	open_listen_only = listen_only.value();
 	source.visible(connection_ui);
-	port_text.visible(connection_ui && open_source == SOURCE_USB);
 	card_text.visible(connection_ui && open_source == SOURCE_LAN);
 	listen_only.visible(connection_ui && open_source == SOURCE_LAN);
 
+	if(connection_ui)
+		std.global("prolink_last").set([source = open_source, port = open_port, card = open_card, listen = open_listen_only]);
+
 	device.close();
+	look_ms = -100000.0;
+	for(d = 0; d < views.size(); d++) {
+		views[d] = None;
+		ctrl_idle[d] = false;
+	}
 	sent_mixer = -1;
 	sent_enhanced = -1;
 	sent_hold = -1.0;
@@ -387,19 +409,7 @@ fmt_pitch(x) {
 	return "+" + s;
 }
 
-// ms -> "3:07.4"
-fmt_time(ms) {
-	t = std.int(math.abs(ms) / 100); // tenths
-	minutes = t / 600;
-	seconds = (t - minutes * 600) / 10;
-	tenth = t - minutes * 600 - seconds * 10;
-	s = std.string(minutes) + ":";
-	if(seconds < 10)
-		s = s + "0";
-	return s + std.string(seconds) + "." + std.string(tenth);
-}
-
-// ms -> "3:07" (whole seconds, for the second time of a panel)
+// ms -> "3:07"
 fmt_time_s(ms) {
 	t = std.int(math.abs(ms) / 1000);
 	minutes = t / 60;
@@ -482,20 +492,41 @@ key_of(pl) {
 	return std.string(k);
 }
 
-// The chips of a deck: label, shown, fill, text colour. Live has its own badge and ring (draw_live_badge()). `keep`:
-// only the first ones (where room is short the key goes first, then MT, Sync, Send BPM; Master stays). Send BPM: this
-// deck gives the tempo to the lighting desks / Ableton Link (sendingBpm of the module: ProlinkBridge "Tempo from",
-// the Send BPM tab of DJ Watch), in the `on` colour: that output is on. MT: key lock (master tempo) is on, neutral like
-// the key.
-PILLS = 5;
+// "8A · Artist" for the line under the title, "" without a track. With key shift, or pitched without key lock, the key
+// that sounds behind it: "8A > 10A" (CDJ-3000 generation)
+sub_of(pl) {
+	key = key_of(pl);
+	if(pl.liveKey && pl.liveKey != "")
+		key = key + (key != "" ? " > " : "") + pl.liveKey;
+	artist = pl.track && pl.track.artist ? pl.track.artist : "";
+	return key + (key != "" && artist != "" ? " · " : "") + artist;
+}
+
+is_looping(pl) {
+	return pl.looping ? true : false;
+}
+
+// "Loop 4", "Loop 1/2"; "Loop" where the player does not tell the length
+loop_text(pl) {
+	beats = pl.loopBeats ?? 0;
+	if(beats <= 0)
+		return "Loop";
+	if(beats < 0.99)
+		return "Loop 1/" + std.string(std.int(1.0 / beats + 0.5));
+	return "Loop " + std.string(std.int(beats + 0.5));
+}
+
+// The chips of a deck: label, shown, fill, text colour. Master and Live have marks of their own (the light BPM box, the
+// ring and the filled number). `keep`: only the first ones (where room is short MT goes first, then Sync, then Loop). Send BPM: this
+// deck gives the tempo to the lighting desks / Ableton Link (sendingBpm of the module: ProlinkBridge "Tempo from", the
+// Outputs tab of DJ Watch), in the `on` colour: that output is on. MT: key lock (master tempo) is on, neutral.
+PILLS = 4;
 pill_labels(pl, keep = PILLS) {
 	sync_fill = vec4f(accent3.x, accent3.y, accent3.z, 1.0);
-	key = key_of(pl);
 	sending = !std.is_none(pl.sendingBpm) && pl.sendingBpm;
-	key_lock = !std.is_none(pl.keyLock) && pl.keyLock == true;
-	return [["Master", pl.master && keep > 0, UI_TEXT, UI_CANVAS], ["Send BPM", sending && keep > 1, UI_ON, UI_ON_INK],
-		["Sync", pl.sync && keep > 2, sync_fill, ink_on(sync_fill)], ["MT", key_lock && keep > 3, UI_CONTROL_HOVER, UI_TEXT],
-		["Key " + key, key != "" && keep > 4, UI_CONTROL_HOVER, UI_TEXT]];
+	key_lock = pl.keyLock ? true : false; // not `== true`: a json bool never equals it, the chip stayed away (2026-12-25)
+	return [["Send BPM", sending && keep > 0, UI_ON, UI_ON_INK], [loop_text(pl), is_looping(pl) && keep > 1, LOOP_COLOR, UI_CANVAS],
+		["Sync", pl.sync && keep > 2, sync_fill, ink_on(sync_fill)], ["MT", key_lock && keep > 3, UI_CONTROL_HOVER, UI_TEXT]];
 }
 
 // Width draw_pills() will use, without drawing
@@ -517,9 +548,8 @@ pills_fit(pl, size, x_left, x_right) {
 	return keep;
 }
 
-// Master, Send BPM, Sync, MT and the key as small chips, right-aligned at x_right; returns the width used. Read from the
-// left they are Master · Send BPM · Sync · MT · Key, like the lanes (top to bottom). Each one is a word, so it reads without
-// its colour: Master light, Send BPM in `on`, Sync in the accent (it follows the master, like a link), the key neutral.
+// Send BPM, Loop, Sync and MT as small chips, right-aligned at x_right; returns the width used. Each one is a word, so it reads
+// without its colour: Send BPM in `on`, Sync in the accent (it follows the master, like a link).
 draw_pills(x_right, y, pl, size, keep = PILLS) {
 	x = x_right;
 	hh = size * 1.55;
@@ -549,29 +579,6 @@ fill_tri(a, b, c3, color) {
 	nvgFill();
 }
 
-// "Live" badge with the 60° chamfer of the brand (top left and bottom right cut, radius.chamfer), as a playing clip in
-// the Clipview has it (gridview_item.cpp): left edge at x, centred on y, text size `size`; returns its width
-draw_live_badge(x, y, size) {
-	nvgFontSize(size);
-	nvgFontFace("sans-bold");
-	w = nvgTextBounds(vec2f(0, 0), "Live")[0] + size;
-	h = size * 1.4;
-	ch = h * 0.31;  // 5 of 16 px
-	top = y - h * 0.5;
-	nvgBeginPath();
-	nvgMoveTo(vec2f(x + ch, top));
-	nvgLineTo(vec2f(x + w, top));
-	nvgLineTo(vec2f(x + w, top + h - ch));
-	nvgLineTo(vec2f(x + w - ch, top + h));
-	nvgLineTo(vec2f(x, top + h));
-	nvgLineTo(vec2f(x, top + ch));
-	nvgClosePath();
-	nvgFillColor(UI_LIVE);
-	nvgFill();
-	draw_text(vec2f(x + w * 0.5, y + size * 0.03), "Live", size, "sans-bold", UI_ON_INK, ALIGN_CENTER_MIDDLE);
-	return w;
-}
-
 // Ring around the panel or lane of a live deck (x, y, w x h): 4 px at 1080 lines, the width of a linked edge
 // (size.calm_edge_linked), inside the rectangle so it does not run into the gap
 draw_live_ring(x, y, w, h, lw) {
@@ -583,8 +590,7 @@ draw_live_ring(x, y, w, h, lw) {
 	nvgStroke();
 }
 
-// BPM in a box like on the CDJ-3000: on the tempo master filled light with dark text (as the Master chip), else only
-// an outline. Right-aligned at x_right, centred on y; returns the width of the box.
+// BPM in a box like on the CDJ-3000: on the tempo master filled light with dark text, else only an outline. Right-aligned at x_right, centred on y; returns the width of the box.
 draw_bpm_box(x_right, y, bpm_text, size, master) {
 	nvgFontSize(size);
 	nvgFontFace("mono");
@@ -605,42 +611,20 @@ draw_bpm_box(x_right, y, bpm_text, size, master) {
 	return w;
 }
 
-// Player number in a box (control fill), like PLAYER on the CDJ-3000: x, y, w x h
+// Player number in a box, like PLAYER on the CDJ-3000: x, y, w x h; a live deck has it on the `live` fill
 draw_number_box(x, y, w, h, d, present) {
+	live = present && live_decks[d];
 	nvgBeginPath();
 	nvgRoundedRect(vec2f(x, y), vec2f(w, h), UI_RADIUS_CONTROL * ui_px);
-	nvgFillColor(UI_CONTROL);
+	nvgFillColor(live ? UI_LIVE : UI_CONTROL);
 	nvgFill();
-	draw_text(vec2f(x + w * 0.5, y + h * 0.52), std.string(d + 1), math.min(h * 0.62, w * 0.8), "sans-bold", present ? UI_TEXT : UI_TEXT_3, ALIGN_CENTER_MIDDLE);
+	draw_text(vec2f(x + w * 0.5, y + h * 0.52), std.string(d + 1), math.min(h * 0.62, w * 0.8), "sans-bold", live ? UI_ON_INK : (present ? UI_TEXT : UI_TEXT_3), ALIGN_CENTER_MIDDLE);
 }
 
-// Artwork square of deck d at x, y (size s): the shader draws the picture there (art_rects); without one an empty
-// square in the control tone
-draw_art_box(d, x, y, s) {
-	if(marks[d].art) {
-		art_rects[d] = vec4f(x, y, s, s);
-		return None;
-	}
-	nvgBeginPath();
-	nvgRoundedRect(vec2f(x, y), vec2f(s, s), UI_RADIUS_CONTROL * ui_px);
-	nvgFillColor(UI_CONTROL);
-	nvgFill();
-}
-
-// Time with the tenths smaller, like the CDJ: "-3:07" big and ".4" small, right-aligned at x_right on the baseline
-// row y. text = time_text(); returns the width used.
+// Time right-aligned at x_right, centred on y; returns the width used
 draw_time(x_right, y, text, size, color) {
-	dot = text.find(".");
-	if(dot < 0) {
-		draw_text(vec2f(x_right, y), text, size, "mono", color, ALIGN_RIGHT_MIDDLE);
-		return nvgTextBounds(vec2f(0, 0), text)[0];
-	}
-	tail = text.substr(dot);
-	base = y + size * 0.33; // one baseline for both sizes
-	draw_text(vec2f(x_right, base), tail, size * 0.68, "mono", color, ALIGN_RIGHT_BASELINE);
-	tw = nvgTextBounds(vec2f(0, 0), tail)[0];
-	draw_text(vec2f(x_right - tw, base), text.substr(0, dot), size, "mono", color, ALIGN_RIGHT_BASELINE);
-	return tw + nvgTextBounds(vec2f(0, 0), text.substr(0, dot))[0];
+	draw_text(vec2f(x_right, y), text, size, "mono", color, ALIGN_RIGHT_MIDDLE);
+	return nvgTextBounds(vec2f(0, 0), text)[0];
 }
 
 // "#e0301e" -> vec4f
@@ -674,8 +658,11 @@ scale3(c, k) {
 // CDJ: like ShowKontrol / the CDJ-3000 (3-band blue / orange / white, red playhead, red downbeats).
 // VIBEVJ: one accent colour (read from the theme, so it follows Appearance > Accent colour) for the waveform and the
 // downbeats, a white playhead. The chrome (surfaces, texts, badges) is the same in both: the Shizo UI tokens (UI_*).
+// Returns true when the colours were set anew (the style changed; VibeVJ: every 120 frames, the theme may have changed)
 apply_style() {
 	if(style_ctrl.value() != STYLE_VIBEVJ) {
+		if(P && P.style == STYLE_CDJ)
+			return false;
 		P = [
 			style = STYLE_CDJ,
 			low = vec3f(0.10, 0.36, 1.00), mid = vec3f(1.00, 0.64, 0.12), high = vec3f(0.96, 0.96, 1.00),
@@ -684,16 +671,19 @@ apply_style() {
 		];
 		accent3 = UI_ACCENT;  // the CDJ style always uses the default accent (Sync badge), not the theme's
 		accent_frames = 0;    // read the theme again when switching back to VibeVJ
-		return None;
+		phrase_colors = std.json();
+		return true;
 	}
 	// Accent of the UI theme, read every 120 frames (to_json() is not free)
-	if(accent_frames <= 0 && theme_widget) {
-		accent_frames = 120;
+	accent_frames = accent_frames - 1;
+	if(accent_frames > 0 && P && P.style == STYLE_VIBEVJ)
+		return false;
+	accent_frames = 120;
+	if(theme_widget) {
 		t = theme_widget.theme().to_json();
 		if(t && t.accent_color)
 			accent3 = vec3f(t.accent_color.r, t.accent_color.g, t.accent_color.b);
 	}
-	accent_frames = accent_frames - 1;
 	A = accent3;
 	T = vec3f(UI_TEXT.x, UI_TEXT.y, UI_TEXT.z);
 	P = [
@@ -701,6 +691,8 @@ apply_style() {
 		low = A, mid = mix3(A, T, 0.5), high = scale3(T, 0.62),
 		playhead = T, loop = vec3f(0.95, 0.72, 0.25), tick = scale3(T, 0.5), down = A,
 	];
+	phrase_colors = std.json();
+	return true;
 }
 
 // Palette to the shader; `lw` = line width in output pixels (2 at 1080 lines)
@@ -713,11 +705,10 @@ style_uniforms(lw) {
 	shader.uniform("c_tick", P.tick);
 	shader.uniform("c_down", P.down);
 	shader.uniform("radius", UI_RADIUS_WINDOW * lw * 0.5);
-	shader.uniform("stripe", 2.0); // 4 px at 1080 lines, like a linked notch edge (size.calm_edge_linked)
 }
 
 // Colors of the phrase groups (CDJ: same as the web interface; VIBEVJ: tones of the UI plus the accent)
-phrase_color(group) {
+phrase_group_color(group) {
 	if(P.style == STYLE_VIBEVJ) {
 		if(group == "intro" || group == "outro")
 			return UI_CONTROL_HOVER;
@@ -746,6 +737,14 @@ phrase_color(group) {
 	return hex_color("#888c99", 1.0);
 }
 
+// Colour of a phrase group, worked out once per style
+phrase_color(group) {
+	key = group ? group : "other";
+	if(!phrase_colors.has(key))
+		phrase_colors[key] = phrase_group_color(group);
+	return phrase_colors[key];
+}
+
 // Color of the phrase name in the deck panel: in VIBEVJ the dark band tones are too faint as text on the panel,
 // so they are lifted towards the text color
 phrase_label_color(group) {
@@ -756,20 +755,21 @@ phrase_label_color(group) {
 }
 
 // Phrases as a colored band (x0, y, w x h) for the time ms_a..ms_b across the width. The name sits at the
-// left edge of the visible part, where it fits; phrases that are over (before now_ms) are dimmed.
-draw_phrase_band(phrases, x0, y, w, h, ms_a, ms_b, now_ms, lw) {
+// left edge of the visible part, where it fits; phrases that are over (before now_ms) are dimmed. `first`: the phrase to
+// start with (they are in order).
+draw_phrase_band(phrases, x0, y, w, h, ms_a, ms_b, now_ms, lw, first = 0) {
 	if(!phrases || phrases.size() == 0 || h < 2 || ms_b <= ms_a)
 		return None;
 	k = w / (ms_b - ms_a);
 	fs = h * 0.72;
 	nvgSave();
 	nvgScissor(vec2f(x0, y), vec2f(w, h));
-	for(i = 0; i < phrases.size(); i++) {
+	for(i = first; i < phrases.size(); i++) {
 		ph = phrases[i];
-		if(std.is_none(ph.ms) || std.is_none(ph.endMs))
+		if(std.is_none(ph.ms) || std.is_none(ph.endMs) || ph.endMs <= ms_a)
 			continue;
-		if(ph.endMs <= ms_a || ph.ms >= ms_b)
-			continue;
+		if(ph.ms >= ms_b)
+			break;
 		xs = x0 + (ph.ms - ms_a) * k;
 		a = math.max(x0, xs);
 		b = math.min(x0 + w, x0 + (ph.endMs - ms_a) * k);
@@ -808,7 +808,15 @@ draw_detail_phrases(d, x0, y0, ww, wh, lw) {
 	ms = m.col / 0.15;
 	f = playhead_ctrl.value() / 100.0;
 	h = math.round(math.max(6 * lw, math.min(wh * 0.12, 16 * lw * L.scale)));
-	draw_phrase_band(m.phrases, x0, y0 + wh - h, ww, h, ms - span * f, ms + span * (1 - f), ms, lw);
+	// The first phrase in view: near the one of the last frame
+	ms_a = ms - span * f;
+	i = math.min(m.phrase_i, m.phrases.size() - 1);
+	for(i > 0 && (m.phrases[i].ms ?? 0) > ms_a)
+		i--;
+	for(i < m.phrases.size() - 1 && (m.phrases[i].endMs ?? 0) <= ms_a)
+		i++;
+	m.phrase_i = i;
+	draw_phrase_band(m.phrases, x0, y0 + wh - h, ww, h, ms_a, ms + span * (1 - f), ms, lw, i);
 }
 
 // Phrases along the bottom of the whole-track waveform of deck d
@@ -861,17 +869,22 @@ draw_detail_cues(d, x0, y0, ww, wh, lw) {
 	s = math.max(math.min(wh * 0.08, 22 * lw), 9 * lw); // fits the headroom above the waveform (ROOM in decks.glsl)
 	nvgSave();
 	nvgScissor(vec2f(x0, y0), vec2f(ww, wh));
+	k = ww / cols;
 	for(i = 0; i < m.cues.size(); i++) {
+		x = head + (m.cue_cols[i] - m.col) * k;
+		if(x > x0 + ww + s)
+			continue;
+		if(x < x0 - s * 8 && head + (m.cue_ends[i] - m.col) * k < x0)
+			continue;
 		cue = m.cues[i];
-		x = head + (cue.ms * 0.15 - m.col) / cols * ww;
-		color = hex_color(cue.color, 1.0);
+		color = m.cue_colors[i];
 		if(is_loop(cue)) {
 			color = LOOP_COLOR;
 			x2 = head + (cue.endMs * 0.15 - m.col) / cols * ww;
 			if(x2 >= x0 && x2 <= x0 + ww)
 				fill_rect(vec2f(x2 - lw, y0), vec2f(2 * lw, wh), with_alpha(color, x2 < head ? 0.45 : 0.9));
 		}
-		if(x < x0 - s * 8 || x > x0 + ww + s)
+		if(x < x0 - s * 8)
 			continue;
 		if(x < head)
 			color = with_alpha(color, 0.45); // already played, like the dimmed waveform
@@ -886,6 +899,27 @@ draw_detail_cues(d, x0, y0, ww, wh, lw) {
 	nvgRestore();
 }
 
+// The running loop on the scrolling waveform of deck d: a tinted field with its two edges, behind the cues
+draw_detail_loop(d, x0, y0, ww, wh, lw) {
+	m = marks[d];
+	pl = views[d];
+	if(!m.wave || !pl || !pl.loop)
+		return None;
+	k = ww / (L.span * 150.0);
+	head = x0 + ww * playhead_ctrl.value() / 100.0;
+	a = head + (pl.loop[0] * 0.15 - m.col) * k;
+	b = head + (pl.loop[1] * 0.15 - m.col) * k;
+	left = math.max(a, x0);
+	right = math.min(b, x0 + ww);
+	if(right <= left)
+		return None;
+	fill_rect(vec2f(left, y0), vec2f(right - left, wh), with_alpha(LOOP_COLOR, 0.16));
+	if(a >= x0)
+		fill_rect(vec2f(a - lw, y0), vec2f(2 * lw, wh), LOOP_COLOR);
+	if(b <= x0 + ww)
+		fill_rect(vec2f(b - lw, y0), vec2f(2 * lw, wh), LOOP_COLOR);
+}
+
 // Cue marks on the whole-track waveform of deck d (area x0, y0, pw x ph), same mapping as draw_preview()
 draw_preview_cues(d, x0, y0, pw, ph, lw) {
 	m = marks[d];
@@ -897,7 +931,7 @@ draw_preview_cues(d, x0, y0, pw, ph, lw) {
 	for(i = 0; i < m.cues.size(); i++) {
 		cue = m.cues[i];
 		x = x0 + cue.ms / m.dur * pw;
-		color = is_loop(cue) ? LOOP_COLOR : hex_color(cue.color, 1.0);
+		color = is_loop(cue) ? LOOP_COLOR : m.cue_colors[i];
 		if(cue.ms * 0.15 < m.col)
 			color = with_alpha(color, 0.5); // already played, like the dimmed waveform
 		fill_rect(vec2f(x - lw * 0.5, y0), vec2f(lw, ph), with_alpha(color, color.w * 0.75));
@@ -979,7 +1013,6 @@ compute_layout() {
 	if(compact) {
 		L.top = 0.0;
 		L.info_w = COMPACT_INFO * scale * k;
-		L.right_w = 0.0;
 	}
 	else {
 		// Panel row: 30 % of the height, outputs higher than 16:9 no more than their width needs. In flat strips the text
@@ -995,7 +1028,6 @@ compute_layout() {
 		L.head = math.min(head / ph, 0.7);
 		L.top = (ph * rows + row_gap + PAD * h) / h;
 		L.info_w = PANELS_LEFT * k;
-		L.right_w = PANELS_RIGHT * k;
 	}
 	// Seconds across the scrolling waveforms: ZOOM is the span at a 1920 px wide output (so 1920 x 1080 and 4K look as
 	// before); wider outputs keep its seconds per pixel and show more, with the playhead at its place mostly of what comes
@@ -1003,7 +1035,7 @@ compute_layout() {
 	w = fw;
 	if(L.hist_w > 0)
 		w = fw - L.hist_w * fw - gap;
-	ww = math.max(w - 2 * L.pad_w * fw - (L.info_w + L.right_w) * fw - gap * 0.5, 1.0);
+	ww = math.max(w - 2 * L.pad_w * fw - L.info_w * fw - gap * 0.5, 1.0);
 	ref = ww - (fw - 1920.0 * u);  // the same lane at 1920 px width (the columns keep their pixel widths)
 	L.span = math.max(zoom.value(), 0.1) * ww / math.max(ref, ww * 0.1);
 }
@@ -1022,11 +1054,11 @@ draw_fader(pl, x, y, h) {
 	fill_rect(vec2f(x, y + h - fh), vec2f(w, fh), color);
 }
 
-// "Channel 3?" in the cue colour at the bottom of the lane of a deck that seems to play on another channel
+// "Ch 3?" in the cue colour at the bottom of the lane of a deck that seems to play on another channel
 draw_mapping_hint(d, x, y, w, size) {
 	if(!mixer_info || !mixer_info.hint || mixer_info.hint.player != d + 1)
 		return None;
-	draw_text(vec2f(x + w * 0.5, y), "Channel " + std.string(mixer_info.hint.channel) + "?", size, "sans-bold", UI_CUE, ALIGN_CENTER_MIDDLE);
+	draw_text(vec2f(x + w * 0.5, y), "Ch " + std.string(mixer_info.hint.channel) + "?", size, "sans-bold", UI_CUE, ALIGN_CENTER_MIDDLE);
 }
 
 // Four squares for the beat in the bar, the current one lit; the one in the downbeat colour of the beat grid
@@ -1066,7 +1098,7 @@ cue_text(pl) {
 	return "Cue " + std.string(pl.beatsToCue);
 }
 
-// Time display: remaining ("-3:07.4") or elapsed ("1:02.3"). "—" while a loaded track has no position (only the
+// Time display: remaining ("-3:07") or elapsed ("1:02"). "—" while a loaded track has no position (only the
 // CDJ-3000 sends it) or no length, "" without a track
 time_text(pl) {
 	track = pl.track;
@@ -1075,9 +1107,9 @@ time_text(pl) {
 	if(std.is_none(pl.positionMs))
 		return "—";
 	if(time_ctrl.value() == TIME_ELAPSED)
-		return fmt_time(pl.positionMs);
+		return fmt_time_s(pl.positionMs);
 	if(track.durationMs)
-		return "-" + fmt_time(track.durationMs - pl.positionMs);
+		return "-" + fmt_time_s(track.durationMs - pl.positionMs);
 	return "—";
 }
 
@@ -1092,138 +1124,108 @@ title_of(pl) {
 	return "Loading…";
 }
 
-// The other time in whole seconds, for a second, quieter readout: elapsed while Time display shows the remaining
-// time, remaining otherwise; "" without a position or length
-other_time_text(pl) {
-	track = pl.track;
-	if(!track || std.is_none(pl.positionMs))
-		return "";
-	if(time_ctrl.value() == TIME_ELAPSED)
-		return track.durationMs ? "-" + fmt_time_s(track.durationMs - pl.positionMs) : "";
-	return fmt_time_s(pl.positionMs);
-}
-
 // BPM of a deck for the BPM box: "—" without a track (the player still reports a tempo then)
 bpm_of(pl) {
 	return pl.track ? fmt1(pl.effectiveBpm) : "—";
 }
 
-// Model of the player ("CDJ-3000", "SC6000 A"), "" if unknown
-model_of(pl) {
-	if(std.is_none(pl.name))
+// "+1.20%", "" at 0 and without a track
+pitch_text(pl) {
+	if(!pl.track || math.abs(pl.pitch) < 0.005)
 		return "";
-	return std.string(pl.name);
+	return fmt_pitch(pl.pitch) + "%";
 }
 
-// Infos in the text part of a panel (panel layout), three rows like the screen of a CDJ-3000:
-//   [num] [art] Title ..........................  [BPM]
-//   [   ] [   ] Artist .......  Master Send BPM Sync MT Key   +1.20%
-//   Live  model  beats Cue 16 Drop 12      1:02 ▶ -3:07.4
+// The four beats, then "Buildup 12" and "Cue 28" from x on, as far as they fit before `right` (beat squares of size bs,
+// texts of size fs)
+draw_counts(pl, x, y, right, bs, fs, c) {
+	x = x + draw_beats(vec2f(x, y), bs, pl.beatInBar) + bs;
+	phrase = phrase_text(pl);
+	if(phrase != "" && right - x > fs * 2) {
+		phrase = fit_text(phrase, fs, "sans-bold", right - x);
+		draw_text(vec2f(x, y), phrase, fs, "sans-bold", phrase_label_color(pl.phraseGroup), ALIGN_LEFT_MIDDLE);
+		x = x + nvgTextBounds(vec2f(0, 0), phrase)[0] + fs * 0.8;
+	}
+	cue = cue_text(pl);
+	if(cue == "")
+		return None;
+	nvgFontSize(fs);
+	nvgFontFace("sans-bold");
+	if(nvgTextBounds(vec2f(0, 0), cue)[0] <= right - x)
+		draw_text(vec2f(x, y), cue, fs, "sans-bold", pl.beatsToCue <= 16 ? c.cue : c.text_2, ALIGN_LEFT_MIDDLE);
+}
+
+// Infos in the text part of a panel (panel layout), three rows:
+//   [num] [art] Title .................................  [BPM]
+//   [   ] [   ] 8A · Artist ....  Send BPM Sync MT   +1.20%
+//   beats  Buildup 12  Cue 28                      ▶  -3:07
+// The artwork takes room only when the track has one.
 draw_panel_text(pl, d, x0, y0, pw, head, c) {
 	// Text size from the height of the panel; narrow panels (five or six decks, tall outputs) take it from their width
-	base = math.min(head * 0.2, pw * 0.05);
+	base = math.min(head * 0.22, pw * 0.055);
 	fs = base * L.scale;
-	gap = fs * 0.45;
-	r1 = y0 + head * 0.24;
+	gap = fs * 0.5;
+	r1 = y0 + head * 0.25;
 	r2 = y0 + head * 0.55;
 	r3 = y0 + head * 0.84;
-	box_y = y0 + head * 0.08;
-	box_h = head * 0.62;    // the number box and the artwork span rows 1 and 2
+	box_y = y0 + head * 0.09;
+	box_h = head * 0.6;     // the number box and the artwork span rows 1 and 2
 	present = pl && pl.present;
-	nx = x0 + math.max(fs * 0.6, 8 * ui_px); // right of the state stripe
-	box_w = math.min(box_h * 0.66, pw * 0.11);
+	nx = x0 + math.max(fs * 0.5, 8 * ui_px);
+	box_w = math.min(box_h * 0.72, pw * 0.11);
 	draw_number_box(nx, box_y, box_w, box_h, d, present);
 	if(!present) {
-		draw_text(vec2f(nx + box_w + gap * 2, y0 + head * 0.39), "No player", fs, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
+		draw_text(vec2f(nx + box_w + gap * 1.5, y0 + head * 0.39), "No player", fs, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
 		return None;
 	}
 
-	// Right column: BPM box, tempo, time
 	rx = x0 + pw - fs * 0.6;
+	tx = nx + box_w + gap;
+	if(!pl.track) {
+		draw_text(vec2f(tx + gap * 0.5, y0 + head * 0.39), "No track", fs, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
+		return None;
+	}
 	bpm_w = draw_bpm_box(rx, r1, bpm_of(pl), fs * 1.2, pl.master);
-	pitch = fmt_pitch(pl.pitch) + "%";
-	draw_text(vec2f(rx, r2), pitch, fs * 0.85, "mono", c.text_2, ALIGN_RIGHT_MIDDLE);
-	pitch_w = nvgTextBounds(vec2f(0, 0), pitch)[0];
-	time_x = rx - draw_time(rx, r3, time_text(pl), fs * 1.05, c.text) - fs * 0.35;
-	time_x = time_x - draw_play_state(time_x, r3, fs * 0.55, pl.playing) - fs * 0.5; // left end of time + play state
 
 	// Artwork right of the number, as high as the number box; smaller (down to 60 %) or left out where the title would
 	// keep less room than for a few words
-	tx = nx + box_w + gap;
-	art = math.min(box_h, rx - bpm_w - fs * 0.6 - tx - gap - fs * 8);
-	if(art >= box_h * 0.6) {
-		draw_art_box(d, tx, box_y + (box_h - art) * 0.5, art);
-		tx = tx + art + gap;
-	}
-	block_end = tx - gap; // number box and artwork; row 3 below them: Live badge and model
-
-	// Title up to the BPM box, artist up to the chips (Master, Sync, Key) left of the tempo
-	ps = math.max(fs * 0.6, MIN_BADGE);
-	chips_x = rx - pitch_w - fs * 0.5;
-	keep = pills_fit(pl, ps, tx, chips_x);
-	artist_w = chips_x - pills_width(pl, ps, keep) - tx;
-	draw_pills(chips_x, r2, pl, ps, keep);
-	title_w = rx - bpm_w - fs * 0.6 - tx;
-	nvgSave();
-	nvgScissor(vec2f(tx, y0), vec2f(math.max(math.max(artist_w, title_w), 1.0), head));
-	draw_text(vec2f(tx, r1), fit_text(title_of(pl), fs * 1.05, "sans-bold", title_w), fs * 1.05, "sans-bold", c.text, ALIGN_LEFT_MIDDLE);
-	if(pl.track && pl.track.artist && artist_w > fs * 2)
-		draw_text(vec2f(tx, r2), fit_text(pl.track.artist, fs * 0.85, "sans", artist_w), fs * 0.85, "sans", c.text_2, ALIGN_LEFT_MIDDLE);
-	nvgRestore();
-
-	// Row 3 under the number and the artwork: the Live badge, then the model of the player
-	lx = nx;
-	if(live_decks[d])
-		lx = lx + draw_live_badge(lx, r3, math.max(fs * 0.62, MIN_BADGE)) + gap;
-	model = model_of(pl);
-	if(model != "" && block_end - lx > fs * 2)
-		draw_text(vec2f(lx, r3), fit_text(model, fs * 0.62, "sans", block_end - lx), fs * 0.62, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
-
-	// Row 3 from the title on: beats, cue countdown, phrase, and the other time before the play sign if there is room
-	bx = tx + draw_beats(vec2f(tx, r3), fs * 0.6, pl.beatInBar) + fs * 0.6;
-	cue = cue_text(pl);
-	if(cue != "") {
-		draw_text(vec2f(bx, r3), cue, fs * 0.8, "mono", pl.beatsToCue <= 16 ? c.cue : c.text_2, ALIGN_LEFT_MIDDLE);
-		bx = bx + nvgTextBounds(vec2f(0, 0), cue)[0] + fs * 0.7;
-	}
-	phrase = phrase_text(pl);
-	phrase_w = 0.0;
-	if(phrase != "") {
-		nvgFontSize(fs * 0.8);
-		nvgFontFace("sans-bold");
-		phrase_w = nvgTextBounds(vec2f(0, 0), phrase)[0];
-	}
-	other = other_time_text(pl);
-	if(other != "") {
-		nvgFontSize(fs * 0.72);
-		nvgFontFace("mono");
-		other_w = nvgTextBounds(vec2f(0, 0), other)[0];
-		if(time_x - bx - phrase_w - fs * 0.8 > other_w) {
-			draw_text(vec2f(time_x, r3), other, fs * 0.72, "mono", c.text_3, ALIGN_RIGHT_MIDDLE);
-			time_x = time_x - other_w - fs * 0.6;
+	if(marks[d].art) {
+		art = math.min(box_h, rx - bpm_w - fs * 0.6 - tx - gap - fs * 8);
+		if(art >= box_h * 0.6) {
+			art_rects[d] = vec4f(tx, box_y + (box_h - art) * 0.5, art, art);
+			tx = tx + art + gap;
 		}
 	}
-	room = time_x - bx;
-	if(phrase != "" && room > fs * 2)
-		draw_text(vec2f(bx, r3), fit_text(phrase, fs * 0.8, "sans-bold", room), fs * 0.8, "sans-bold", phrase_label_color(pl.phraseGroup), ALIGN_LEFT_MIDDLE);
+
+	draw_text(vec2f(tx, r1), fit_text(title_of(pl), fs * 1.05, "sans-bold", rx - bpm_w - fs * 0.6 - tx), fs * 1.05, "sans-bold", c.text, ALIGN_LEFT_MIDDLE);
+
+	// Row 2: key and artist up to the chips, the tempo of the pitch fader right (nothing at 0)
+	right = rx;
+	pitch = pitch_text(pl);
+	if(pitch != "") {
+		draw_text(vec2f(rx, r2), pitch, fs * 0.8, "mono", c.text_2, ALIGN_RIGHT_MIDDLE);
+		right = right - nvgTextBounds(vec2f(0, 0), pitch)[0] - fs * 0.5;
+	}
+	ps = math.max(fs * 0.6, MIN_BADGE);
+	keep = pills_fit(pl, ps, tx, right);
+	right = right - draw_pills(right, r2, pl, ps, keep) - fs * 0.3;
+	sub = sub_of(pl);
+	if(sub != "" && right - tx > fs * 2)
+		draw_text(vec2f(tx, r2), fit_text(sub, fs * 0.85, "sans", right - tx), fs * 0.85, "sans", c.text_2, ALIGN_LEFT_MIDDLE);
+
+	// Row 3: beats, phrase, cue countdown; right the time with the play sign
+	right = rx - draw_time(rx, r3, time_text(pl), fs * 1.05, c.text) - fs * 0.35;
+	right = right - draw_play_state(right, r3, fs * 0.55, pl.playing) - fs * 0.5;
+	draw_counts(pl, nx, r3, right, fs * 0.62, fs * 0.85, c);
 }
 
-// Infos in the info column of a compact lane: number + Live + model and chips + BPM, the artwork next to title and
-// artist, beats + cue + pitch + time, and the phrase in a row of its own when the lane is high enough (in the row above
-// otherwise, where it often had no room)
+// Infos in the info column of a compact lane: number + chips + BPM, the artwork next to title and artist (with the key),
+// then tempo and time, and beats, phrase and cue in a row of their own when the lane is high enough
 draw_lane_text(pl, d, x0, y0, iw, lh, h, c) {
 	fs = math.min(math.min(lh * 0.19, 54 * L.u) * L.scale, iw * 0.115); // iw already scales with TEXT SIZE
-	block = fs * 3.9;
-	phrase = "";
-	phrase_row = false;
-	if(pl && pl.present) {
-		phrase = phrase_text(pl);
-		phrase_row = phrase != "" && lh >= fs * 4.75;
-		if(phrase_row)
-			block = fs * 4.55;
-	}
-	else
-		block = fs * 1.1; // only the number row
+	loaded = pl && pl.present && pl.track;
+	four = loaded && lh >= fs * 4.75;
+	block = loaded ? (four ? fs * 4.55 : fs * 3.9) : fs * 1.2; // only the number row
 	y = y0 + math.max((lh - block) * 0.5, fs * 0.2);
 	x = x0 + math.max(fs * 0.55, 8 * ui_px);
 	right = x0 + iw - fs * 0.45;
@@ -1231,62 +1233,41 @@ draw_lane_text(pl, d, x0, y0, iw, lh, h, c) {
 
 	nvgSave();
 	nvgScissor(vec2f(x0, y0), vec2f(iw, lh));
-	draw_text(vec2f(x, r1), std.string(d + 1), fs * 1.1, "sans-bold", pl && pl.present ? c.text : c.text_3, ALIGN_LEFT_MIDDLE);
-	nx = x + nvgTextBounds(vec2f(0, 0), std.string(d + 1))[0] + fs * 0.35;
-	if(!pl || !pl.present) {
-		draw_text(vec2f(nx, r1), "No player", fs * 0.6, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
+	present = pl && pl.present;
+	draw_number_box(x, r1 - fs * 0.55, fs * 0.95, fs * 1.1, d, present);
+	nx = x + fs * 1.3;
+	if(!loaded) {
+		draw_text(vec2f(nx, r1), present ? "No track" : "No player", fs * 0.6, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
 		nvgRestore();
 		return None;
 	}
 	ps = math.max(fs * 0.36, math.min(MIN_BADGE, fs * 0.6));
 	bpm_w = draw_bpm_box(right, r1, bpm_of(pl), fs * 0.85, pl.master);
 	chips_x = right - bpm_w - fs * 0.3;
-	if(live_decks[d])
-		nx = nx + draw_live_badge(nx, r1, ps) + fs * 0.3;
-	keep = pills_fit(pl, ps, nx, chips_x);
-	chips_x = chips_x - draw_pills(chips_x, r1, pl, ps, keep);
-	model = model_of(pl);
-	if(model != "" && chips_x - nx > fs * 1.5)
-		draw_text(vec2f(nx, r1), fit_text(model, ps, "sans", chips_x - nx - fs * 0.2), ps, "sans", c.text_3, ALIGN_LEFT_MIDDLE);
-	nvgRestore();
+	draw_pills(chips_x, r1, pl, ps, pills_fit(pl, ps, nx, chips_x));
 
 	// Artwork left of title and artist (both rows), when the column is wide enough for it
 	tx = x;
 	art = fs * 1.45;
-	if(right - x > fs * 7) {
-		draw_art_box(d, x, y + fs * 1.3, art);
+	if(marks[d].art && right - x > fs * 7) {
+		art_rects[d] = vec4f(x, y + fs * 1.35, art, art);
 		tx = x + art + fs * 0.35;
 	}
-	nvgSave();
-	nvgScissor(vec2f(tx, y0), vec2f(math.max(right - tx, 1.0), lh));
 	tw = right - tx;
-	draw_text(vec2f(tx, y + fs * 1.65), fit_text(title_of(pl), fs * 0.62, "sans-bold", tw), fs * 0.62, "sans-bold", c.text, ALIGN_LEFT_MIDDLE);
-	if(pl.track && pl.track.artist)
-		draw_text(vec2f(tx, y + fs * 2.4), fit_text(pl.track.artist, fs * 0.52, "sans", tw), fs * 0.52, "sans", c.text_2, ALIGN_LEFT_MIDDLE);
-	nvgRestore();
+	draw_text(vec2f(tx, y + fs * 1.7), fit_text(title_of(pl), fs * 0.64, "sans-bold", tw), fs * 0.64, "sans-bold", c.text, ALIGN_LEFT_MIDDLE);
+	draw_text(vec2f(tx, y + fs * 2.45), fit_text(sub_of(pl), fs * 0.52, "sans", tw), fs * 0.52, "sans", c.text_2, ALIGN_LEFT_MIDDLE);
 
+	// The time right with the play sign, left of it the tempo (four rows) or the counts (three)
 	row = y + fs * 3.35;
-	bx = x + draw_beats(vec2f(x, row), fs * 0.36, pl.beatInBar) + fs * 0.3;
-	cue = cue_text(pl);
-	if(cue != "") {
-		draw_text(vec2f(bx, row), cue, fs * 0.48, "mono", pl.beatsToCue <= 16 ? c.cue : c.text_2, ALIGN_LEFT_MIDDLE);
-		bx = bx + nvgTextBounds(vec2f(0, 0), cue)[0] + fs * 0.3;
+	px = right - draw_time(right, row, time_text(pl), fs * 0.6, c.text) - fs * 0.2;
+	px = px - draw_play_state(px, row, fs * 0.32, pl.playing) - fs * 0.3;
+	if(four) {
+		draw_text(vec2f(x, row), pitch_text(pl), fs * 0.5, "mono", c.text_2, ALIGN_LEFT_MIDDLE);
+		draw_counts(pl, x, y + fs * 4.12, right, fs * 0.38, fs * 0.54, c);
 	}
-	// Right to left: time, play state, pitch
-	px = right - draw_time(right, row, time_text(pl), fs * 0.52, c.text) - fs * 0.2;
-	px = px - draw_play_state(px, row, fs * 0.3, pl.playing) - fs * 0.3;
-	pitch = fmt_pitch(pl.pitch) + "%";
-	draw_text(vec2f(px, row), pitch, fs * 0.48, "mono", c.text_2, ALIGN_RIGHT_MIDDLE);
-	if(phrase == "")
-		return None;
-	if(phrase_row) {
-		draw_text(vec2f(x, y + fs * 4.12), fit_text(phrase, fs * 0.52, "sans-bold", right - x), fs * 0.52, "sans-bold", phrase_label_color(pl.phraseGroup), ALIGN_LEFT_MIDDLE);
-		return None;
-	}
-	// The phrase in between, if there is room left
-	room = px - nvgTextBounds(vec2f(0, 0), pitch)[0] - fs * 0.4 - bx;
-	if(room > fs * 1.6)
-		draw_text(vec2f(bx, row), fit_text(phrase, fs * 0.48, "sans-bold", room), fs * 0.48, "sans-bold", phrase_label_color(pl.phraseGroup), ALIGN_LEFT_MIDDLE);
+	else
+		draw_counts(pl, x, row, px, fs * 0.36, fs * 0.5, c);
+	nvgRestore();
 }
 
 // Chevron at center (size s) pointing left (dir -1) or right (dir 1)
@@ -1389,125 +1370,136 @@ click_history(pos) {
 	return true;
 }
 
-// Texts on top of the shader output (coordinates = output pixels). Same geometry as main() in decks.glsl.
-draw_overlay() {
+// Where the lanes are (output pixels), the same geometry as main() in decks.glsl: w = room of the decks (without the
+// history column), y0 = top of the first lane, lh = height of one, wx / ww = left edge and width of the waveforms
+lane_geometry() {
 	rs = shader.render_size();
-	fw = rs.x * 1.0;   // whole output; the decks use w (without the history column)
+	fw = rs.x * 1.0;   // whole output
 	h = rs.y * 1.0;
-	n = nlanes;
-	ui_px = h / 1080.0;
-	// Text colours of the overlay (Shizo UI tokens)
-	c = [text = UI_TEXT, text_2 = UI_TEXT_2, text_3 = UI_TEXT_3, cue = UI_CUE];
+	gap = GAP * h;
 	pad_x = L.pad_w * fw;
 	pad_y = PAD * h;
-	gap = GAP * h;
-	lw = line_width(fw, h);
-	for(k = 0; k < NDECKS; k++)
-		art_rects[k] = vec4f(0, 0, 0, 0); // set again by draw_art_box() for the decks that show their artwork
 	w = fw;
+	if(L.hist_w > 0)
+		w = fw - L.hist_w * fw - gap;
+	y0 = L.top > 0 ? L.top * h + gap : pad_y;
+	iw = L.info_w * fw;
+	return [fw = fw, h = h, gap = gap, pad_x = pad_x, pad_y = pad_y, w = w, y0 = y0, iw = iw,
+		lh = (h - pad_y - y0 - (nlanes - 1) * gap) / nlanes, wx = pad_x + iw + gap * 0.5, ww = w - 2 * pad_x - iw - gap * 0.5,
+		lw = line_width(fw, h)];
+}
+
+panel_geometry(g) {
+	cols = panel_cols(nlanes);
+	rows = panel_rows(nlanes);
+	return [cols = cols, w = (g.w - 2 * g.pad_x - (cols - 1) * g.gap) / cols, h = (L.top * g.h - g.pad_y - (rows - 1) * g.gap) / rows];
+}
+
+// Everything that stands still between two beats: texts, previews' phrases and cues, history. Drawn into the texture of
+// `texts`, only when texts_state() changed.
+draw_texts() {
+	g = lane_geometry();
+	n = nlanes;
+	h = g.h;
+	ui_px = h / 1080.0;
+	lw = g.lw;
+	// Text colours of the overlay (Shizo UI tokens)
+	c = [text = UI_TEXT, text_2 = UI_TEXT_2, text_3 = UI_TEXT_3, cue = UI_CUE];
+	for(k = 0; k < NDECKS; k++)
+		art_rects[k] = vec4f(0, 0, 0, 0); // set again below for the decks that show their artwork
 	if(L.hist_w > 0) {
-		cw = L.hist_w * fw;
-		w = fw - cw - gap;
-		hist_rect = [x = fw - pad_x - cw, y = pad_y, w = cw, h = h - 2 * pad_y];
-		draw_history(hist_rect.x, hist_rect.y, cw, hist_rect.h, L.hist_full * fw, lw, c);
+		cw = L.hist_w * g.fw;
+		hist_rect = [x = g.fw - g.pad_x - cw, y = g.pad_y, w = cw, h = h - 2 * g.pad_y];
+		draw_history(hist_rect.x, hist_rect.y, cw, hist_rect.h, L.hist_full * g.fw, lw, c);
 	}
 
 	if(L.top > 0) {
-		cols = panel_cols(n);
-		rows = panel_rows(n);
-		pw = (w - 2 * pad_x - (cols - 1) * gap) / cols;
-		ph = (L.top * h - pad_y - (rows - 1) * gap) / rows;
+		p = panel_geometry(g);
 		for(i = 0; i < n; i++) {
 			d = lane_decks[i];
 			if(d < 0)
 				continue;
-			px0 = pad_x + (i % cols) * (pw + gap);
-			py0 = pad_y + (i / cols) * (ph + gap);
-			draw_panel_text(views[d], d, px0, py0, pw, ph * L.head, c);
-			draw_preview_phrases(d, px0, py0 + ph * L.head, pw, ph * (1 - L.head), lw);
-			draw_preview_cues(d, px0, py0 + ph * L.head, pw, ph * (1 - L.head), lw);
-			if(live_decks[d])
-				draw_live_ring(px0, py0, pw, ph, lw);
+			px0 = g.pad_x + (i % p.cols) * (p.w + g.gap);
+			py0 = g.pad_y + (i / p.cols) * (p.h + g.gap);
+			draw_panel_text(views[d], d, px0, py0, p.w, p.h * L.head, c);
+			draw_preview_phrases(d, px0, py0 + p.h * L.head, p.w, p.h * (1 - L.head), lw);
+			draw_preview_cues(d, px0, py0 + p.h * L.head, p.w, p.h * (1 - L.head), lw);
 		}
 	}
 
-	y0 = pad_y;
-	if(L.top > 0)
-		y0 = L.top * h + gap;
-	lh = (h - pad_y - y0 - (n - 1) * gap) / n;
-	iw = L.info_w * fw;
+	bar = L.pbar * g.lh;
 	for(i = 0; i < n; i++) {
-		ly = y0 + i * (lh + gap);
+		ly = g.y0 + i * (g.lh + g.gap);
 		d = lane_decks[i];
 		if(d < 0) {
-			draw_text(vec2f(w * 0.5, ly + lh * 0.5), "Waiting for CDJs…", math.min(lh * 0.12, 32.4 * L.u), "sans", c.text_2, ALIGN_CENTER_MIDDLE);
+			draw_text(vec2f(g.w * 0.5, ly + g.lh * 0.5), "Waiting for CDJs…", math.min(g.lh * 0.12, 32.4 * L.u), "sans", c.text_2, ALIGN_CENTER_MIDDLE);
 			continue;
 		}
 		pl = views[d];
-
-		// Cue flags on the waveforms, same areas as in main() of decks.glsl
-		wx = pad_x + iw + gap * 0.5;
-		ww = w - 2 * pad_x - L.right_w * fw - iw - gap * 0.5;
-		bar = L.pbar * lh;
 		if(bar > 0 && marks[d].preview) {
-			draw_detail_phrases(d, wx, ly, ww, lh - bar, lw);
-			draw_detail_cues(d, wx, ly, ww, lh - bar, lw);
-			draw_preview_phrases(d, wx, ly + lh - bar + lw, ww, bar - lw, lw);
-			draw_preview_cues(d, wx, ly + lh - bar + lw, ww, bar - lw, lw);
+			draw_preview_phrases(d, g.wx, ly + g.lh - bar + lw, g.ww, bar - lw, lw);
+			draw_preview_cues(d, g.wx, ly + g.lh - bar + lw, g.ww, bar - lw, lw);
 		}
-		else {
-			draw_detail_phrases(d, wx, ly, ww, lh, lw);
-			draw_detail_cues(d, wx, ly, ww, lh, lw);
-		}
-
-		// A live deck: ring around the whole lane (with the BPM column of the panel layout)
-		if(live_decks[d])
-			draw_live_ring(pad_x, ly, w - 2 * pad_x, lh, lw);
-		draw_fader(pl, pad_x + 2.0 * lw + 4.0 * ui_px, ly + lh * 0.12, lh * 0.76); // right of the state stripe (2 line widths)
-		draw_mapping_hint(d, pad_x, ly + lh - math.min(lh * 0.09, 20.0 * L.u), iw, math.max(math.min(lh * 0.1, 22.0 * L.u), MIN_BADGE));
+		draw_mapping_hint(d, g.pad_x, ly + g.lh - math.min(g.lh * 0.09, 20.0 * L.u), g.iw, math.max(math.min(g.lh * 0.1, 22.0 * L.u), MIN_BADGE));
 		if(L.compact) {
-			draw_lane_text(pl, d, pad_x, ly, iw, lh, h, c);
+			draw_lane_text(pl, d, g.pad_x, ly, g.iw, g.lh, h, c);
 			continue;
 		}
-		// Panel layout: deck number and the Live badge left, BPM (boxed on the tempo master), tempo and chips right
-		fs = math.min(lh * 0.28, 37.8 * L.u) * L.scale;
-		cy = ly + lh * 0.5;
-		ps = math.max(fs * 0.36, math.min(MIN_BADGE, fs * 0.6));
-		present = pl && pl.present;
-		badge = present && live_decks[d] && lh > fs * 2.6;
-		ny = badge ? cy - fs * 0.35 : cy;
-		draw_text(vec2f(pad_x + iw * 0.5, ny), std.string(d + 1), fs * 1.3, "sans-bold", present ? c.text : c.text_3, ALIGN_CENTER_MIDDLE);
-		if(badge) {
-			nvgFontSize(ps);
-			nvgFontFace("sans-bold");
-			bw = nvgTextBounds(vec2f(0, 0), "Live")[0] + ps;
-			draw_live_badge(pad_x + (iw - bw) * 0.5, ny + fs * 1.05, ps);
-		}
-		if(!present)
-			continue;
-		rx = w - pad_x - L.right_w * fw * 0.5;
-		nvgFontSize(fs * 0.7);
-		nvgFontFace("mono");
-		bpm_text = bpm_of(pl);
-		bw = nvgTextBounds(vec2f(0, 0), bpm_text)[0] + fs * 0.35;
-		draw_bpm_box(rx + bw * 0.5, cy - fs * 0.45, bpm_text, fs * 0.7, pl.master);
-		draw_text(vec2f(rx, cy + fs * 0.45), fmt_pitch(pl.pitch) + "%", fs * 0.6, "mono", c.text_2, ALIGN_CENTER_MIDDLE);
-		// Master / Send BPM / Sync / MT / Key under each other, centred under the tempo, if the lane is high enough (Master first: in a
-		// short lane only the first one fits)
-		py = cy + fs * 1.15;
-		for(chip : pill_labels(pl)) {
-			if(!chip[1] || py + ps > ly + lh)
-				continue;
-			cw2 = pill_width(chip[0], ps);
-			hh = ps * 1.55;
-			nvgBeginPath();
-			nvgRoundedRect(vec2f(rx - cw2 * 0.5, py - hh * 0.5), vec2f(cw2, hh), math.min(UI_RADIUS_CONTROL * ui_px, hh * 0.5));
-			nvgFillColor(chip[2]);
-			nvgFill();
-			draw_text(vec2f(rx, py), chip[0], ps, "sans-bold", chip[3], ALIGN_CENTER_MIDDLE);
-			py = py + ps * 1.9;
-		}
+		// Panel layout: only the number of the deck, everything else is in its panel
+		bh = math.min(math.min(g.lh * 0.36, g.iw * 0.9), 64.0 * L.u);
+		bw = math.min(bh * 0.86, g.iw * 0.7);
+		draw_number_box(g.pad_x + (g.iw - bw) * 0.5, ly + (g.lh - bh) * 0.5, bw, bh, d, pl && pl.present);
 	}
+}
+
+// What moves with the music, every frame on top of the shader: cues and phrases on the scrolling waveforms, the fader
+// bars and the rings of the live decks
+draw_moving() {
+	g = lane_geometry();
+	ui_px = g.h / 1080.0;
+	lw = g.lw;
+	bar = L.pbar * g.lh;
+	panels = L.top > 0 ? panel_geometry(g) : None;
+	for(i = 0; i < nlanes; i++) {
+		d = lane_decks[i];
+		if(d < 0)
+			continue;
+		ly = g.y0 + i * (g.lh + g.gap);
+		wh = bar > 0 && marks[d].preview ? g.lh - bar : g.lh;
+		draw_detail_phrases(d, g.wx, ly, g.ww, wh, lw);
+		draw_detail_loop(d, g.wx, ly, g.ww, wh, lw);
+		draw_detail_cues(d, g.wx, ly, g.ww, wh, lw);
+		draw_fader(views[d], g.pad_x + 2.0 * lw, ly + g.lh * 0.12, g.lh * 0.76);
+		if(!live_decks[d])
+			continue;
+		draw_live_ring(g.pad_x, ly, g.w - 2 * g.pad_x, g.lh, lw);
+		if(panels)
+			draw_live_ring(g.pad_x + (i % panels.cols) * (panels.w + g.gap), g.pad_y + (i / panels.cols) * (panels.h + g.gap), panels.w, panels.h, lw);
+	}
+}
+
+// All that draw_texts() shows, as one string: `texts` is drawn again when it differs. The played part of the previews
+// moves on with the seconds of the time.
+texts_state() {
+	rs = shader.render_size();
+	key = std.string(rs.x) + "x" + std.string(rs.y) + "|" + std.string(L.top) + "|" + std.string(L.head) + "|" + std.string(L.info_w) + "|" + std.string(L.hist_w)
+		+ "|" + std.string(L.scale) + "|" + std.string(L.pbar) + "|" + std.string(P.style) + std.string(accent3.x) + std.string(accent3.y) + "|" + std.string(hist_count) + "|" + std.string(hist_items.size());
+	if(mixer_info && mixer_info.hint)
+		key += "|" + std.string(mixer_info.hint.player) + ">" + std.string(mixer_info.hint.channel);
+	for(i = 0; i < nlanes; i++) {
+		d = lane_decks[i];
+		key += "\n" + std.string(d);
+		pl = d < 0 ? None : views[d];
+		if(!pl || !pl.present)
+			continue;
+		m = marks[d];
+		key += m.tid + "," + std.string(m.trev) + (m.art ? "a" : "") + (m.preview ? "p" : "") + (pl.master ? "M" : "") + (pl.sync ? "S" : "")
+			+ (pl.playing ? ">" : "") + (live_decks[d] ? "L" : "") + (pl.sendingBpm ? "B" : "") + (pl.keyLock ? "K" : "")
+			+ (is_looping(pl) ? loop_text(pl) : "");
+		if(pl.track)
+			key += "," + bpm_of(pl) + "," + pitch_text(pl) + "," + time_text(pl) + "," + std.string(pl.beatInBar) + "," + cue_text(pl) + "," + phrase_text(pl) + "," + (pl.liveKey ?? "");
+	}
+	return key;
 }
 
 // The history settings to the module (they belong to the connection; DJ Watch sets its own, standalone_ui)
@@ -1603,7 +1595,7 @@ clamp_int(v, lo, hi) {
 // jump when the bar comes or goes) and its height without the zoom bar. Two size reads per frame.
 measure_view() {
 	view_w = view_scroll.width() - view_scroll.scrollbar_width() - 4.0; // 4: padding of the vertical layout
-	view_h = view_scroll.height() - PREVIEW_RESERVE * 1.0;
+	view_h = view_scroll.height() - (connection_ui ? PREVIEW_RESERVE : PREVIEW_RESERVE_STANDALONE) * 1.0;
 }
 
 // Output size for the OUTPUT setting: a preset, Custom (OUTPUT WIDTH x OUTPUT HEIGHT) or Fit window (OUTPUT HEIGHT, the
@@ -1625,7 +1617,7 @@ output_target(index) {
 // the same for OUTPUT_SETTLE frames (typing a number, dragging the edge of the window), so the render target is not
 // reallocated every frame
 apply_output() {
-	index = output_ctrl.value();
+	index = connection_ui ? output_ctrl.value() : OUTPUT_FIT; // DJ Watch: always the shape of its window
 	now = false;
 	if(index != output_index) {
 		output_index = index;
@@ -1685,10 +1677,25 @@ on_free() {
 }
 
 entry(generator, area) {
-	generator.window.fixed_size(vec2f(640, 720));
+	generator.window.fixed_size(vec2f(860, 660));
 
 	view_scroll = area.vscroll().anchor(0).anchor_bottom(0);
 	area = view_scroll.content().layout(nanogui.layout_vertical());
+
+	// Where the decks come from, first of all; the rest of the connection is under Mixer and connection
+	source = area.controlcombo("SOURCE").caption("Source");
+	source.items(["USB", "Demo", "Network", "Network card"]).segmented(true); //index-based (SOURCE_USB = 0, …, SOURCE_LAN = 3)
+	source.tooltip("Where the CDJ data comes from. USB: DJ Watch on this computer. Demo: a recorded set. Network: a DJ Watch relay over ShizoNet. Network card: no DJ Watch, this computer joins the DJ network itself (Pioneer CDJs and Denon players)\n[[wiki:Output-and-Devices#prolink-cdjs]]");
+	card_text = area.controltext("NETWORK CARD (empty = auto)").caption("Network card (empty = auto)").value("");
+	card_text.tooltip("Network card in the DJ network: its name (Windows: \"Ethernet 2\", Linux: eth1, macOS: en7) or its address. Empty: the card on which CDJs show up (Denon players: every card)\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]");
+	listen_only = area.controlbutton("LISTEN ONLY").caption("Listen only").push(1).value(0);
+	listen_only.tooltip("Send nothing into the DJ network: tempo and beats only, no track titles, waveforms or cues\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]");
+	last = std.global("prolink_last").get();
+	if(last) { // like the DJ generator set up last: the two share one connection
+		source.value(last.source);
+		card_text.value(last.card);
+		listen_only.value(last.listen);
+	}
 
 	// Read the source before the shader exists: a source set after the first frame is not compiled
 	shader_src = fileio.read_string(generator.path + "/src/decks.glsl");
@@ -1697,6 +1704,14 @@ entry(generator, area) {
 	shader.render_size(vec2i(1920, 1080));
 
 	shader.keep_aspect_ratio(true);
+	texts = area.shader().visible(false).fixed_height(20);
+	texts.fragment_source("#version 330 core\nvoid main() { fragColor = vec4(0.0); }\n");
+	texts.render_size(vec2i(1920, 1080));
+	texts.on_demand(true);
+	texts.render_draw([]() {
+		draw_texts();
+	});
+	shader.input("texts", texts);
 	// + and - zoom while the view has the focus (click into it), 0 resets
 	shader.on_keyboard_character([](ch) {
 		if(ch == "+")
@@ -1742,47 +1757,46 @@ entry(generator, area) {
 		ctrl_out.value(shader);
 	});
 
-	settings = area.collapsable("Settings").content().layout(nanogui.layout_vertical());
-	source = settings.controlcombo("SOURCE").tooltip("USB: DJ Watch on USB. Demo: a recorded set. Network: a relay over ShizoNet. Network card: no DJ Watch, this computer joins the DJ network (CDJs and Denon players)\n[[wiki:Output-and-Devices#prolink-cdjs]]").caption("Source");
-	source.items(["USB", "Demo", "Network", "Network card"]).segmented(true); //index-based (SOURCE_USB = 0, …, SOURCE_LAN = 3)
-	source.tooltip("Where the CDJ data comes from. USB: DJ Watch on this computer. Demo: a recorded set. Network: a DJ Watch relay over ShizoNet. Network card: no DJ Watch, this computer joins the DJ network itself (Pioneer CDJs and Denon players)\n[[wiki:Output-and-Devices#prolink-cdjs]]");
-	port_text = settings.controltext("PORT (empty = auto)").tooltip("USB: the port of DJ Watch. Empty: it is found by itself").caption("Port (empty = auto)").value("");
-	card_text = settings.controltext("NETWORK CARD (empty = auto)").tooltip("Network card: the card in the DJ network, name or address. Empty: the card on which CDJs show up (Denon players: every card)\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]").caption("Network card (empty = auto)").value("");
-	card_text.tooltip("Network card in the DJ network: its name (Windows: \"Ethernet 2\", Linux: eth1, macOS: en7) or its address. Empty: the card on which CDJs show up (Denon players: every card)\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]");
-	listen_only = settings.controlbutton("LISTEN ONLY").tooltip("Network card: send nothing into the DJ network. Then only tempo, beats and on air come in, no titles, waveforms or cues\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]").caption("Listen only").push(1).value(0);
-	listen_only.tooltip("Send nothing into the DJ network: tempo and beats only, no track titles, waveforms or cues\n[[wiki:Output-and-Devices#without-dj-watch-network-card]]");
+	view = area.collapsable("View").content().layout(nanogui.layout_vertical());
 	// AUTO = one lane per player that is there; older projects stored 1-4 here, which still means 1-4 lanes (5 and 6 were
 	// added at the end in November 2026)
-	deck_count = settings.controlcombo("DECKS").tooltip("Auto: one lane for each player that is there (up to 6). 1 to 6: that many lanes").caption("Decks").items(["Auto", "1", "2", "3", "4", "5", "6"]); //index-based (0 = auto)
-	layout_ctrl = settings.controlcombo("LAYOUT").tooltip("Decks and lanes: panels with title and preview above the waveforms. Lanes only: the infos inside each lane, more room").caption("Layout").items(["Decks and lanes", "Lanes only (compact)"]); //index-based (LAYOUT_LANES = 1)
-	playhead_ctrl = settings.controlfloat("PLAYHEAD (% from left)").tooltip("Where the playhead stands: less shows more of what comes, more shows more of what was").caption("Playhead from left").unit("%").min(10).max(50).value(30);
-	overview_ctrl = settings.controlcombo("OVERVIEW IN LANES").tooltip("The whole track as a bar in each lane. Auto: in the compact layout").caption("Overview in lanes").items(["Auto", "On", "Off"]).segmented(true); //index-based (OVERVIEW_AUTO, …)
-	text_size = settings.controlslider("TEXT SIZE").tooltip("How big titles, times and BPM are drawn").caption("Text size").value(0.5);
-	// New in October 2026 (OneLibraryCompanion, #354); index-based (TIME_ELAPSED = 1), older projects get Remaining
-	time_ctrl = settings.controlcombo("Time display").items(["Remaining", "Elapsed"]).segmented(true)
+	deck_count = view.controlcombo("DECKS").tooltip("Auto: one lane for each player that is there (up to 6). 1 to 6: that many lanes").caption("Decks").items(["Auto", "1", "2", "3", "4", "5", "6"]).segmented(true); //index-based (0 = auto)
+	layout_ctrl = view.controlcombo("LAYOUT").tooltip("Decks and lanes: panels with title and preview above the waveforms. Lanes only: the infos inside each lane, more room").caption("Layout").items(["Decks and lanes", "Lanes only"]).segmented(true); //index-based (LAYOUT_LANES = 1)
+	style_ctrl = view.controlcombo("STYLE").tooltip("The colours of the waveforms: CDJ like the players, or VibeVJ in the accent colour\n[[wiki:Output-and-Devices#prolink-cdjs]]").caption("Style").items(["CDJ", "VibeVJ"]).segmented(true); //index-based (STYLE_VIBEVJ = 1)
+	time_ctrl = view.controlcombo("Time display").items(["Remaining", "Elapsed"]).segmented(true)
 		.tooltip("Time next to each deck: Remaining counts down to the end of the track, Elapsed counts up from its start\n[[wiki:Output-and-Devices#prolink-cdjs]]");
-	zoom = settings.controlfloat("ZOOM (seconds)").caption("Zoom").unit("s").min(ZOOM_MIN).max(ZOOM_MAX).value(ZOOM_DEFAULT)
+	text_size = view.controlslider("TEXT SIZE").tooltip("How big titles, times and BPM are drawn").caption("Text size").value(0.5);
+	zoom = view.controlfloat("ZOOM (seconds)").caption("Zoom").unit("s").min(ZOOM_MIN).max(ZOOM_MAX).value(ZOOM_DEFAULT)
 		.tooltip("Seconds across the lanes at an output 1920 px wide. Wider outputs show more of what comes at the same speed; the zoom bar shows the seconds visible\n[[wiki:Output-and-Devices#prolink-cdjs]]");
-	output_ctrl = settings.controlcombo("OUTPUT").caption("Output"); //index-based: new sizes only at the end (OUTPUT_CUSTOM, OUTPUT_FIT)
+	playhead_ctrl = view.controlfloat("PLAYHEAD (% from left)").tooltip("Where the playhead stands: less shows more of what comes, more shows more of what was").caption("Playhead from left").unit("%").min(10).max(50).value(30);
+	overview_ctrl = view.controlcombo("OVERVIEW IN LANES").tooltip("The whole track as a bar in each lane. Auto: in the compact layout").caption("Overview in lanes").items(["Auto", "On", "Off"]).segmented(true); //index-based (OVERVIEW_AUTO, …)
+	history_ctrl = view.controlcombo("HISTORY").tooltip("Off, or the played tracks as a column right of the decks").caption("History").items(["Off", "Right column"]).segmented(true); //index-based (HISTORY_COLUMN = 1)
+	history_open_ctrl = view.controlbutton("HISTORY OPEN").tooltip("Opens or folds the history column (also H, or a click into it)").caption("Show history").push(1).value(1);
+	view_settings = view;
+	theme_widget = view;
+
+	picture_section = area.collapsable("Picture size");
+	picture = picture_section.content().layout(nanogui.layout_vertical());
+	output_ctrl = picture.controlcombo("OUTPUT").caption("Output"); //index-based: new sizes only at the end (OUTPUT_CUSTOM, OUTPUT_FIT)
 	names = [];
 	for(i = 0; i < OUTPUTS.size(); i++)
 		names.push_back(OUTPUTS[i][0]);
 	output_ctrl.items(names).tooltip("Size of the rendered view. Custom: Width x Height. Fit window: the shape of this window, Height high\n[[wiki:Output-and-Devices#prolink-cdjs]]");
 	// New in October 2026: older projects get 1920 x 1080 here, which only Custom and Fit window read
-	width_ctrl = settings.controlint("OUTPUT WIDTH").caption("Width (px)").min(OUTPUT_W_MIN).max(OUTPUT_W_MAX).value(1920).visible(false);
-	height_ctrl = settings.controlint("OUTPUT HEIGHT").caption("Height (px)").min(OUTPUT_H_MIN).max(OUTPUT_H_MAX).value(1080).visible(false);
-	style_ctrl = settings.controlcombo("STYLE").tooltip("The colours of the waveforms: CDJ like the players, or VibeVJ in the accent colour\n[[wiki:Output-and-Devices#prolink-cdjs]]").caption("Style").items(["CDJ", "VibeVJ"]).segmented(true); //index-based (STYLE_VIBEVJ = 1)
-	history_ctrl = settings.controlcombo("HISTORY").tooltip("Off, or the played tracks as a column right of the decks").caption("History").items(["Off", "Right column"]).segmented(true); //index-based (HISTORY_COLUMN = 1)
-	history_open_ctrl = settings.controlbutton("HISTORY OPEN").tooltip("Opens or folds the history column (also H, or a click into it)").caption("Show history").push(1).value(1);
-	mixer_data = settings.controlbutton("MIXER DATA").caption("Mixer data (DJM)").push(1).value(0)
+	width_ctrl = picture.controlint("OUTPUT WIDTH").caption("Width (px)").min(OUTPUT_W_MIN).max(OUTPUT_W_MAX).value(1920).visible(false);
+	height_ctrl = picture.controlint("OUTPUT HEIGHT").caption("Height (px)").min(OUTPUT_H_MIN).max(OUTPUT_H_MAX).value(1080).visible(false);
+
+	mixer_group = area.collapsable("Mixer and connection");
+	mix = mixer_group.content().layout(nanogui.layout_vertical());
+	mixer_data = mix.controlbutton("MIXER DATA").caption("Mixer data (DJM)").push(1).value(0)
 		.tooltip("Network card: this computer also announces itself as a PRO DJ LINK Bridge, so a Pioneer DJM sends its faders, EQ and level meters (FADER, VU, EQ of each deck; the fader bar in the lanes). A DJM decides on the first announcement it sees: if it refuses, switch the mixer off and on\n[[wiki:Output-and-Devices#mixer-data]]");
-	enhanced = settings.controlbutton("ENHANCED ON AIR").caption("Enhanced on air").push(1).value(0)
+	enhanced = mix.controlbutton("ENHANCED ON AIR").caption("Enhanced on air").push(1).value(0)
 		.tooltip("ON AIR: a deck that was on air and keeps playing stays on air through a short fader dip or a sing-along with the fader down (for Hold)\n[[wiki:Output-and-Devices#mixer-data]]");
-	live_hold = settings.controlfloat("LIVE HOLD").caption("Hold").unit("s").min(0).max(120).value(10)
+	live_hold = mix.controlfloat("LIVE HOLD").caption("Hold").unit("s").min(0).max(120).value(10)
 		.tooltip("How long a playing deck stays on air with its channel closed (Enhanced on air). 0: as long as it plays");
-	mixer_section = [mixer_data, enhanced, live_hold];
-	smoothing = settings.controlslider("Level smoothing").tooltip("How calm Low, Mid and High move. 0: they follow at once").value(0.5);
-	theme_widget = settings;
+	port_text = mix.controltext("PORT (empty = auto)").tooltip("USB: the port of DJ Watch. Empty: it is found by itself").caption("Port (empty = auto)").value("");
+	if(last)
+		port_text.value(last.port);
 	apply_style();
 
 	// Played tracks: the last ones here, all of them as CSV/TXT in Documents/prolink-history
@@ -1801,13 +1815,17 @@ entry(generator, area) {
 	});
 	hist_rule_ctrl = hist.controlcombo("HISTORY RULE").caption("History rule").items(["Now playing", "Audible 30 s"]).segmented(true); //index-based (HIST_RULES)
 	hist_rule_ctrl.tooltip("Now playing: a track counts when it is the one the audience hears (Now playing below). Audible 30 s: once it was heard for 30 s (channel open on the mixer, without one playing)\n[[wiki:Output-and-Devices#history-and-playlist]]");
-	np_mode_ctrl = hist.controlcombo("NOW PLAYING MODE").caption("Now playing").items(["Smart", "Waits for silence", "Follows master"]); //index-based (NP_MODES)
+	np_mode_ctrl = hist.controlcombo("NOW PLAYING MODE").caption("Now playing").items(["Smart", "Waits for silence", "Follows master"]).segmented(true); //index-based (NP_MODES)
 	np_mode_ctrl.tooltip("Smart: at once when it is the first one heard or the track before was cued or ended, else after 128 beats. Waits for silence: only once nothing else is heard. Follows master: the deck that becomes tempo master\n[[wiki:Output-and-Devices#history-and-playlist]]");
 	playlist_ctrl = hist.controlbutton("WRITE PLAYLIST").caption("Write playlist").push(1).value(0);
 	playlist_ctrl.tooltip("Writes the played tracks while they play to Documents/prolink-history/set-<date>-<time>.csv (start, stop, play time, deck, title, artist, BPM, key); after 30 minutes of silence a new file\n[[wiki:Output-and-Devices#history-and-playlist]]");
 	for(i = 0; i < HIST_LABELS; i++)
 		hist_labels.push_back(hist.label("").visible(false));
 
+	// The values of the decks for effects, one section for all six
+	values_section = area.collapsable("Values of the decks");
+	values = values_section.content().layout(nanogui.layout_vertical());
+	smoothing = values.controlslider("Level smoothing").tooltip("How calm Low, Mid and High move. 0: they follow at once").value(0.5);
 	for(d = 0; d < NDECKS; d++) {
 		name = std.string(d + 1);
 
@@ -1828,11 +1846,10 @@ entry(generator, area) {
 		art_rects.push_back(vec4f(0, 0, 0, 0));
 		revs.push_back(-1);
 		views.push_back(None);
-		marks.push_back([cues = [], phrases = [], dur = 0.0, col = 0.0, wave = false, preview = false, tid = "", trev = -1, art = false]);
+		marks.push_back([cues = [], phrases = [], phrase_i = 0, cue_cols = [], cue_ends = [], cue_colors = [], dur = 0.0, col = 0.0, wave = false, preview = false, tid = "", trev = -1, art = false]);
 
 		group = "deck" + name;
-		section = area.collapsable("Deck " + name);
-		deck_sections.push_back(section);
+		section = values.collapsable("Deck " + name);
 		cnt = section.content().layout(nanogui.layout_vertical());
 		deck_ctrls.push_back([
 			bpm = cnt.controlfloat("BPM", group).tooltip("The tempo of this deck. A [[pure output]]\n[[wiki:Output-and-Devices#prolink-cdjs]]").max(999).as_output(true),
@@ -1847,6 +1864,7 @@ entry(generator, area) {
 			phrase_ramp = cnt.controlslider("PHRASE RAMP", group).tooltip("0 at the start of the current phrase (rekordbox), 1 at its end").caption("Phrase ramp").as_output(true),
 			buildup = cnt.controlslider("BUILDUP", group).tooltip("Rises from 0 to 1 through a buildup, else 0").caption("Buildup").as_output(true),
 			drop = cnt.controlslider("DROP", group).tooltip("1 while a drop plays, else 0").caption("Drop").as_output(true),
+			loop = cnt.controlslider("LOOP", group).tooltip("1 while a loop runs on this deck, else 0").caption("Loop").as_output(true),
 			fader = cnt.controlslider("FADER", group).tooltip("The fader of this deck's channel at the mixer, 0 to 1 (DJM: Mixer data on; Denon mixers). 0 when the mixer sends no faders").caption("Fader").as_output(true),
 			vu = cnt.controlslider("VU", group).tooltip("The level meter of this deck's channel at the mixer, 0 to 1 (DJM: Mixer data on)").caption("VU").as_output(true),
 			eq_low = cnt.controlslider("EQ LOW", group).tooltip("The low EQ knob of this deck's channel, 0.5 = flat (DJM: Mixer data on)").caption("EQ low").as_output(true),
@@ -1856,7 +1874,7 @@ entry(generator, area) {
 	}
 
 	shader.render_draw([]() {
-		draw_overlay();
+		draw_moving();
 	});
 
 	// Same recording as the ProlinkBridge generator, so both share one replay
@@ -1867,19 +1885,16 @@ entry(generator, area) {
 	open_device();
 }
 
-// For the DJ Watch program: no Source / Port / Network card / Listen only (the program sets them through the
-// controls), no History section and no deck values here
+// For the DJ Watch program: no connection (the program sets it through the controls), no Mixer, no History section, no
+// deck values and no output here; the view fills the window
 standalone_ui() {
 	connection_ui = false;
 	source.visible(false);
-	port_text.visible(false);
 	card_text.visible(false);
 	listen_only.visible(false);
-	hist_section.visible(false);
-	for(i = 0; i < mixer_section.size(); i++)
-		mixer_section[i].visible(false);
-	for(i = 0; i < deck_sections.size(); i++)
-		deck_sections[i].visible(false);
+	ctrl_out.visible(false);
+	for(w : [picture_section, mixer_group, hist_section, values_section])
+		w.visible(false);
 	source.parent().refresh_layout();
 }
 
@@ -1955,22 +1970,32 @@ update(generator, tl_pos, pos_delta) {
 	k = 1.0 - smoothing.value() * 0.9;
 
 	apply_mixer_settings();
-	mixer_info = device.mixer();
-	// A DJM on the network (device numbers from 33), or mixer data: only then is "On Air" meaningful
-	mixer_present = mixer_info && mixer_info.present;
-	for(m = 33; m <= 36; m++) {
-		mp = device.player(m);
-		if(mp && mp.present)
-			mixer_present = true;
+	// The mixer, and players that were not there, a few times a second (the faders come with the players)
+	look = std.millis_steady() - look_ms > LOOK_MS;
+	if(look) {
+		look_ms = std.millis_steady();
+		mixer_info = device.mixer();
+		// A DJM on the network (device numbers from 33), or mixer data: only then is "On Air" meaningful
+		mixer_present = mixer_info && mixer_info.present;
+		for(m = 33; m <= 36; m++) {
+			mp = device.player(m);
+			if(mp && mp.present)
+				mixer_present = true;
+		}
 	}
 
-	for(d = 0; d < NDECKS; d++)
-		views[d] = device.player(d + 1);
+	for(d = 0; d < NDECKS; d++) {
+		if(look || (views[d] && views[d].present))
+			views[d] = device.player(d + 1);
+	}
 	compute_live();
 
 	preview_styles = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 	for(d = 0; d < NDECKS; d++) {
 		pl = views[d];
+		// Not there, and nothing left of it: the next deck
+		if((!pl || !pl.present) && ctrl_idle[d] && !look)
+			continue;
 		uniform_name = std.string(d + 1);
 
 		// New waveform, beat grid or cues: upload the texture again
@@ -1983,6 +2008,7 @@ update(generator, tl_pos, pos_delta) {
 			if(info.rev != revs[d]) {
 				data = device.deck_texture(d + 1);
 				if(data) {
+					texts_key = "";
 					tex = images[d].texture();
 					tex.size(vec2i(info.width, info.height));
 					tex.upload_data(data);
@@ -2028,6 +2054,16 @@ update(generator, tl_pos, pos_delta) {
 				if(full && full.cues)
 					marks[d].cues = full.cues;
 			}
+			// Where they are in waveform columns, and their colours: draw_detail_cues() needs them every frame
+			marks[d].cue_cols = [];
+			marks[d].cue_ends = [];
+			marks[d].cue_colors = [];
+			for(cue : marks[d].cues) {
+				marks[d].cue_cols.push_back(cue.ms * 0.15);
+				marks[d].cue_ends.push_back(is_loop(cue) ? cue.endMs * 0.15 : cue.ms * 0.15);
+				marks[d].cue_colors.push_back(hex_color(cue.color, 1.0));
+			}
+			marks[d].phrase_i = 0;
 			request_artwork(d, tid);
 		}
 		apply_artwork(d);
@@ -2045,10 +2081,13 @@ update(generator, tl_pos, pos_delta) {
 			ctrl.phrase_ramp.value(0);
 			ctrl.buildup.value(0);
 			ctrl.drop.value(0);
+			ctrl.loop.value(0);
 			ctrl.fader.value(0);
 			ctrl.vu.value(0);
+			ctrl_idle[d] = true;
 			continue;
 		}
+		ctrl_idle[d] = false;
 
 		position = 0.0;
 		if(pl.positionMs)
@@ -2070,6 +2109,8 @@ update(generator, tl_pos, pos_delta) {
 		if(pl.live && mixer_present)
 			air = 1; // Enhanced on air: still on air through a short fader dip
 		marks[d].col = position * 0.15;
+		if(!connection_ui)
+			continue; // DJ Watch shows no deck values
 
 		ctrl.bpm.value(pl.effectiveBpm);
 		ctrl.beat.value(pl.beatPhase);
@@ -2091,6 +2132,7 @@ update(generator, tl_pos, pos_delta) {
 		}
 		ctrl.buildup.value(buildup);
 		ctrl.drop.value(drop);
+		ctrl.loop.value(is_looping(pl) ? 1 : 0);
 		ctrl.fader.value(value_or_zero(pl.fader));
 		ctrl.vu.value(value_or_zero(pl.vu));
 		ctrl.eq_low.value(value_or_zero(pl.eqLow));
@@ -2100,9 +2142,6 @@ update(generator, tl_pos, pos_delta) {
 
 	shader.uniform("pstyle", vec4f(preview_styles[0], preview_styles[1], preview_styles[2], preview_styles[3]));
 	shader.uniform("pstyle2", vec2f(preview_styles[4], preview_styles[5]));
-	apply_style();
-	rs = shader.render_size();
-	style_uniforms(line_width(rs.x * 1.0, rs.y * 1.0));
 	refresh_history();
 
 	measure_view();
@@ -2110,6 +2149,11 @@ update(generator, tl_pos, pos_delta) {
 	fit_preview();
 	compute_lanes();
 	compute_layout();
+	rs = shader.render_size();
+	if(apply_style() || rs.x != style_size.x || rs.y != style_size.y) {
+		style_size = [x = rs.x, y = rs.y];
+		style_uniforms(line_width(rs.x * 1.0, rs.y * 1.0));
+	}
 	show_zoom(); // also after MIDI, loading a project or a new output size
 	shader.uniform("lanes", vec4f(lane_decks[0], lane_decks[1], lane_decks[2], lane_decks[3]));
 	shader.uniform("lanes2", vec2f(lane_decks[4], lane_decks[5]));
@@ -2117,12 +2161,21 @@ update(generator, tl_pos, pos_delta) {
 	shader.uniform("top", L.top);
 	shader.uniform("head", L.head);
 	shader.uniform("info_w", L.info_w);
-	shader.uniform("right_w", L.right_w);
 	shader.uniform("pbar", L.pbar);
 	shader.uniform("hist_w", L.hist_w);
 	shader.uniform("pad_w", L.pad_w);
 	shader.uniform("playhead", playhead_ctrl.value() / 100.0);
 	shader.uniform("zoom", L.span * 150.0);
+
+	// The texts again when one of them changed
+	trs = texts.render_size();
+	if(trs.x != rs.x || trs.y != rs.y)
+		texts.render_size(rs);
+	key = texts_state();
+	if(key != texts_key) {
+		texts_key = key;
+		texts.request_render();
+	}
 
 	if(open_source == SOURCE_LAN) {
 		// device.state() builds every deck: a few times a second is enough for the status line

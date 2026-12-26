@@ -15,6 +15,7 @@ Views define the layout and behavior of UI components in the application. They c
 | **Patchview.asset** | Free area for generator windows and their links |
 | **Tabview.asset** | Several views in tabs |
 | **Links.asset** | Every link of the project in a list: sender, receiver, type and live value; a click goes to an end |
+| **Show.asset** | The way of every picture to the outputs, the lamps, and a check before the show |
 | **HorizontalSplit.asset** | Two or more views side by side |
 | **VerticalSplit.asset** | Two or more views one above the other |
 
@@ -79,6 +80,21 @@ of a view with `"toolbar": false`.
 - A view that holds areas offers `get_view(index)`. The area knows a split by `set_ratio` and a Tabview by
   `add_new_tab`. A split also offers `view_count`, `is_side_by_side`, `insert_view` / `remove_view` (an area more or
   less), `get_sizes` / `set_sizes` / `maximize_view` (*Maximize*, undo) and `ensure_views`
+
+## show_state (the Show view)
+
+Show.asset asks every generator `dispatch("show_state")` about once a second while it is visible, so the answer has to
+be cheap. A generator without it is a card under *Pictures* when it has an output with a picture (`picture_output()`).
+
+| Key | Who | Meaning |
+|---|---|---|
+| `kind` | all | `mix` (Clipview, CueList), `map` (MapLab, LEDMapper), none for a plain picture |
+| `layers`, `has_clips`, `clips` | mix | the live clips: `[row, name, layer, blend, off, covered_by, out]` |
+| `inputs`, `detail`, `out` | map | how many pictures arrive, the second line of the card, the control with the picture |
+| `outputs` | all | what is on: `[kind = "display", display, window, out]` or `[kind, name, detail, out]` with kind `stream` (Spout, Syphon, NDI) or `led` |
+| `monitors` | all | the *Display* lists of its outputs, for *Choose a picture*: `[name, ctrl]` |
+
+What is drawn as a line comes from the links between the controls (`nanogui.all_links`).
 
 ## Navigation
 

@@ -72,6 +72,23 @@ In short: a vertical split of `[AssetBrowser | GeneratorView & files]` on top, w
 - **.shio** - Application-specific source files
 - Code organization follows module-based architecture
 
+## Contracts (#202)
+
+The engine calls generator modules through the contracts in `../engine/contracts/`:
+
+- **`GeneratorModule`** — required `build(generator, node)`; optional `save_state`, `load_state`, `save_view`,
+  `load_view`, `active`, `on_free`, `hooks`, `update`, `update_pre`, `update_post`, `dispatch`. The mixins
+  `VideoIO`, `Transitionable`, `ItemStack` and `TimelineClip` supply command methods.
+- **`LegacyModule`** — adapts the optional legacy functions (`save_state`, `load_state`, `save_view`,
+  `load_view`, `dispatcher`, `on_free`) behind the same methods. `entry` and the update hooks
+  (`update`, `update_pre`, `update_post`) are still run by the extension loader, not by `LegacyModule`.
+- **`contract.shio`** — `contract_missing` / `contract_error`: a class asset's module object is checked by the names
+  of its methods when it loads, so a missing required method is a clear log error, not a failure deep in a frame.
+
+Class assets export `create(generator, node)` and derive from `GeneratorModule`; old asset/loader modules export
+`entry` (or `native_entry` / `ffgl_entry`) and are wrapped by the engine. The app code in `src/menu/generators/generators.shio` still wires layout callbacks through
+`engine.env`; the `LayoutHost` contract (plan PR 4.2) is not implemented yet.
+
 ## Notes
 
 - Source files are compiled/interpreted by the engine

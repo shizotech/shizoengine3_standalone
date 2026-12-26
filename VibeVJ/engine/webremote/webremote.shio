@@ -18,9 +18,18 @@
 //                                           page_rename, page_remove, page_move. Not in show mode
 //   GET  /api/preview?src=<id>&after=<n>    the live preview: the next picture of a source (another than frame n) as
 //                                           JSON {frame, w, h, img (JPEG, base64)}; 204 when none came within 1.5 s
+//   GET  /api/clips?view=<id>&after=<n>     the pictures of the clips of a Clipview that are newer than n, as JSON
+//                                           {n, pics: [[row, column, JPEG in base64]]}; 204 when none came within 1.5 s
 //   GET  /cuecall, /cuecall.js              the cue call of the lighting desk for the crews (#719): per crew the next
 //   GET  /api/cuecall                       cue of the master deck in bars.beats (engine.desk.shows.cue_call()); the
 //                                           page takes the token of the remote (paired on / first)
+//   GET  /scan, /scan.js, /scan.css         the scan of the venue: the phone films or photographs the room (or picks a
+//                                           finished .ply / .splat) and sends it; VibeVJ builds a Gaussian splat scan
+//                                           from the pictures and puts it on the stage (engine/stage/stage_scan.shio)
+//   GET  /api/scan                          {allowed, show, tools, limits, jobs}
+//   POST /api/scan/begin  {name, kind (frames | file), order, quality, ext}   -> {job}
+//   POST /api/scan/data?id=<job>&n=<i>      picture i (a JPEG) or part i of the file as the body (binary)
+//   POST /api/scan/finish {id}, /api/scan/cancel {id}
 //
 // Trust model (wiki: Web-Remote):
 //   - Off by default. On: it listens on the address picked in Devices > Network > Web remote (every network, one
@@ -34,8 +43,18 @@
 //     only the files of its web app.
 //   - The live preview is off until it is switched on in VibeVJ, and it needs the token too. Pictures are made only
 //     while a phone asks for them (they stop WEB_REMOTE_PREVIEW_IDLE_MS after the last request).
+//   - The pictures of the clips (/api/clips) need the token as well; they show what the names of the clips tell anyway,
+//     so they have no switch. They too are made only while a phone looks at the clips.
 //   - Writes are limited per phone (WEB_REMOTE_MAX_WRITES a second, WEB_REMOTE_MAX_VALUES values each), previews to
 //     WEB_REMOTE_MAX_PREVIEWS requests a second.
+//   - "Announce" is off until the user pastes an address and switches it on. On, the addresses of this computer in the
+//     local network, the PIN and the project name go to that one https address (announce.shio). The remote still only
+//     answers in the local network.
+//   - Scans are off until "Phones can send scans" is switched on in VibeVJ. On, a paired phone can write pictures
+//     (JPEG) and scan files (.ply, .splat) into assets/Stage/Scans, nowhere else, with names VibeVJ makes
+//     (stage_scan_clean_name), up to the limits of stage_scan.shio, and the object of a scan goes onto the stage. Not
+//     in show mode. For the uploads a request may be WEB_REMOTE_MAX_REQUEST bytes (the webserver module takes 1 MB
+//     by default).
 //   - Plain HTTP: anyone who can read the network traffic of the venue Wi-Fi can read a token. Use a network of your
 //     own for shows where that matters.
 // Values are set like MIDI sets them (control.value from a script): no steps of the undo history, links follow. Show
@@ -49,9 +68,14 @@
 // module ends at its first zero byte, #359). The encoder is called through engine/webremote/jpeg.shio, loaded at run
 // time: with a nanogui module that has no encode_jpeg (an older build) that file does not compile, the preview answers
 // 501 and the rest of the remote works (a missing namespace function named in this file would stop all of it).
+//
+// The pictures of the clips: one hidden shader for all of them takes one clip after the other (clip_tick(), at most one
+// each WEB_REMOTE_CLIP_STEP_MS): first the clips without a picture, then the live ones again and again, the others every
+// few seconds. A clip that has not played yet has no picture (black): the phone shows its name.
 // ============================================================================
 
 #include "qrcode"
+#include "announce"
 
 WEB_REMOTE_DEFAULT_PORT = 13350;
 WEB_REMOTE_CONFIG_PATH = "configs/web_remote.json";
@@ -68,6 +92,8 @@ WEB_REMOTE_MAX_PAGE_CONTROLS = 64; //controls on one page
 WEB_REMOTE_MAX_CATALOG = 4000;   //controls /api/controls lists at most
 WEB_REMOTE_NAME_MAX = 40;        //characters of a page name or a label
 WEB_REMOTE_DEFAULT_PAGE = "Controls";
+WEB_REMOTE_MAX_REQUEST = 4194304;  //bytes of one request: a picture or a part of a scan file (stage_scan.shio)
+WEB_REMOTE_MAX_SCAN_WRITES = 40;   //uploads of a scan per second and phone
 
 //The live preview
 WEB_REMOTE_PREVIEW_WIDTHS = [160, 240, 320, 480, 640];
@@ -75,6 +101,29 @@ WEB_REMOTE_PREVIEW_IDLE_MS = 4000;    //a picture stops this long after the last
 WEB_REMOTE_PREVIEW_MAX_SOURCES = 2;   //pictures made at once (each phone picks its own)
 WEB_REMOTE_PREVIEW_WAIT_MS = 1500;    //a request waits this long for a new frame
 WEB_REMOTE_MAX_PREVIEWS = 40;         //preview requests per second and phone
+
+//The pictures of the clips
+WEB_REMOTE_CLIP_W = 256;
+WEB_REMOTE_CLIP_H = 144;
+WEB_REMOTE_CLIP_QUALITY = 70;
+WEB_REMOTE_CLIP_STEP_MS = 40;         //from one picture to the next
+WEB_REMOTE_CLIP_LIVE_MS = 700;        //a live clip gets a new picture this often
+WEB_REMOTE_CLIP_OLD_MS = 5000;        //every other clip
+WEB_REMOTE_CLIP_ANSWER = 12;          //pictures in one answer
+WEB_REMOTE_CLIP_EMPTY = 1500;         //bytes: a JPEG of one color is smaller than this; then a look whether it is black
+//As WEB_REMOTE_PREVIEW_COPY; crop: the part of the source that fills 16:9
+WEB_REMOTE_CLIP_COPY = R"(uniform sampler2D src;
+uniform vec2 crop;
+void main() {
+	vec2 uv = (v_uv - 0.5) * crop + 0.5;
+	vec2 step = vec2(dFdx(uv.x), dFdy(uv.y)) / 4.0;
+	vec3 sum = vec3(0.0);
+	for(int i = 0; i < 4; i++)
+		for(int j = 0; j < 4; j++)
+			sum += textureLod(src, uv + step * (vec2(float(i), float(j)) - 1.5), 0.0).rgb;
+	fragColor = vec4(sum / 16.0, 1.0);
+}
+)";
 //The copy that shrinks the picture: 4 x 4 samples of the full size picture (level 0, as the output textures of the
 //shaders have no smaller levels) for each pixel of the preview, so a fine pattern does not flicker
 WEB_REMOTE_PREVIEW_COPY = R"(uniform sampler2D src;
@@ -112,6 +161,9 @@ WEB_REMOTE_FILES = [
 	[url = "/icon.svg", file = "icon.svg", type = "image/svg+xml"],
 	[url = "/cuecall", file = "cuecall.html", type = "text/html; charset=utf-8"],
 	[url = "/cuecall.js", file = "cuecall.js", type = "text/javascript; charset=utf-8"],
+	[url = "/scan", file = "scan.html", type = "text/html; charset=utf-8"],
+	[url = "/scan.js", file = "scan.js", type = "text/javascript; charset=utf-8"],
+	[url = "/scan.css", file = "scan.css", type = "text/css; charset=utf-8"],
 ];
 
 //A secret of n x 8 hex digits. std.random_hash seeds its generator from std::random_device on every call, so each
@@ -257,6 +309,40 @@ web_remote_describe(ctrl) {
 	return None;
 }
 
+//The first count pictures of list ([n, ...]) in the order of n
+web_remote_oldest(list, count) {
+	out = [];
+	for(list.size() > 0 && out.size() < count) {
+		at = 0;
+		for(i = 1; i < list.size(); i++) {
+			if(list[i].n < list[at].n)
+				at = i;
+		}
+		out.push_back(list[at]);
+		list.erase(at);
+	}
+	return out;
+}
+
+//A picture (r, g, b bytes) of one color: is it black? A few of its bytes say it
+web_remote_dark(buf) {
+	step = math.max(1, std.int(buf.size() / 60));
+	for(i = 0; i < buf.size(); i += step) {
+		if(buf[i] > 6)
+			return false;
+	}
+	return true;
+}
+
+//The name of the project ("" for a new one): the first line of the remote
+web_remote_project() {
+	try {
+		return web_remote_clean_name(std.global("project").name ?? "");
+	}
+	catch(e) {}
+	return "";
+}
+
 //The picture of a generator: the value of its output (a shader, a video), or None
 web_remote_picture(target) {
 	out = None;
@@ -296,7 +382,8 @@ class web_remote
 	error = "";
 
 	//configs/web_remote.json: port, bind ("" every network, "127.0.0.1", or the address of a card), autostart, pin,
-	//devices ([token, name, paired]), phone_edit, preview (0 / 1), preview_fps, preview_width, preview_quality.
+	//devices ([token, name, paired]), phone_edit, preview (0 / 1), preview_fps, preview_width, preview_quality, scan
+	//(0 / 1: phones can send scans of the venue).
 	//Personal, like configs/mcp_server.json: not in the project
 	config = [];
 	//The pages of the remote, saved with the project (web_remote.json): [id, name, controls = [[id, path, label, kind,
@@ -331,10 +418,28 @@ class web_remote
 	preview_stats = [];
 	capture_host = None; //the hidden widget that holds the hidden shaders
 	preview_frames = 0; //the number of the last picture sent
+	//The pictures of the clips: view id -> time of the last request; "view:row:col" -> [view, row, col, guid (of the
+	//clip), jpeg, n, at]; the one hidden shader and the clip it is at; the cells it goes round
+	clips_wanted = [];
+	clip_pics = [];
+	clip_count = 0;
+	clip_shader = None;
+	clip_ready = 0;
+	clip_busy = None;  //[key, view, row, col, guid, buf, state (1 rendered, 2 read back, 3 encoding), at]
+	clip_last = 0;
+	clip_list = [];
+	clip_list_at = 0;
 	jpeg = None; //[module, encode] of WEB_REMOTE_JPEG_FILE, None when this build has no encoder
 
 	files = []; //url -> [body, type], read when the server starts
 
+	//The scans of the venue: an object with begin(info), put(job, n, body), finish(job), cancel(job), job(id), jobs(),
+	//describe(job), tools() and limits() (stage_scan_api of engine/stage/stage_scan.shio, set by the app). None: /api/scan
+	//answers 501
+	scans = None;
+	scan_windows = [];
+
+	announcer = None; //announce.shio: tells the address of the user's choice that the remote is on
 	on_change = None; //callback(): running, devices or the PIN changed (the menu shows it)
 
 	__init__(eng) {
@@ -345,8 +450,11 @@ class web_remote
 		pair_windows = std.json();
 		bad_token_windows = std.json();
 		preview_windows = std.json();
+		scan_windows = std.json();
 		preview_wanted = std.json();
 		captures = std.json();
+		clips_wanted = std.json();
+		clip_pics = std.json();
 		files = std.json();
 		reset_stats();
 		load_config();
@@ -354,11 +462,20 @@ class web_remote
 		if(!jpeg)
 			std.warn("Web remote: " + WEB_REMOTE_NO_JPEG + " The rest of the web remote works.");
 		load_state(None);
+		announcer = web_remote_announcer(this);
+	}
+
+	//VibeVJ quits (__init__.shio, shutdown). Not left to __deinit__: the thread of the announcer keeps this object
+	quit() {
+		if(announcer)
+			announcer.close();
 	}
 
 	__deinit__() {
+		quit();
 		stop();
 		stop_previews();
+		drop_clip_shader();
 	}
 
 	// =========================================================================
@@ -367,7 +484,8 @@ class web_remote
 
 	load_config() {
 		config = [port = WEB_REMOTE_DEFAULT_PORT, bind = "", autostart = 0, pin = "", devices = [], phone_edit = 1,
-			preview = 0, preview_fps = 5, preview_width = 320, preview_quality = 60];
+			preview = 0, preview_fps = 5, preview_width = 320, preview_quality = 60, scan = 0,
+			announce = 0, announce_url = "", announce_id = ""];
 		if(fileio.exists(WEB_REMOTE_CONFIG_PATH)) {
 			try {
 				config.merge(fileio.read_json(WEB_REMOTE_CONFIG_PATH));
@@ -381,6 +499,9 @@ class web_remote
 		config.autostart = web_remote_flag(config.autostart) ? 1 : 0;
 		config.phone_edit = web_remote_flag(config.phone_edit) ? 1 : 0;
 		config.preview = web_remote_flag(config.preview) ? 1 : 0;
+		config.scan = web_remote_flag(config.scan) ? 1 : 0;
+		config.announce = web_remote_flag(config.announce) ? 1 : 0;
+		config.announce_url = std.is_none(config.announce_url) ? "" : std.string(config.announce_url);
 		set_preview(None, config.preview_fps, config.preview_width, config.preview_quality, false);
 		pin_text = std.is_none(config.pin) ? "" : std.string(config.pin);
 		if(pin_text.size() != 6) {
@@ -391,6 +512,10 @@ class web_remote
 			config.pin = pin_text;
 		if(!std.is_json(config.devices))
 			config.devices = [];
+		if(std.is_none(config.announce_id) || std.string(config.announce_id).size() < 6) {
+			config.announce_id = std.random_hash(12);
+			save_config();
+		}
 	}
 
 	save_config() {
@@ -403,6 +528,8 @@ class web_remote
 	}
 
 	changed() {
+		if(announcer)
+			announcer.wake();
 		if(std.is_function(on_change))
 			on_change();
 	}
@@ -483,6 +610,32 @@ class web_remote
 		return "http://" + a[0][1] + ":" + std.string(config.port) + "/";
 	}
 
+	//Phones can send scans of the venue (pictures and scan files into assets/Stage/Scans)
+	set_scan(on) {
+		config.scan = web_remote_flag(on) ? 1 : 0;
+		save_config();
+		changed();
+	}
+
+	//Tell a web address that this web remote is on (announce.shio): on (None keeps it) and the address. "" when fine
+	set_announce(on, address = None) {
+		if(!std.is_none(address))
+			config.announce_url = std.string(address).strip();
+		if(!std.is_none(on))
+			config.announce = web_remote_flag(on) ? 1 : 0;
+		problem = config.announce ? web_remote_announce_problem(config.announce_url) : "";
+		if(problem != "")
+			config.announce = 0;
+		save_config();
+		changed();
+		return problem;
+	}
+
+	//The address of the scan page with the PIN (its QR code is in Stage > Add > Scan with a phone)
+	scan_url() {
+		return url() + "scan#pin=" + config.pin;
+	}
+
 	//The address with the PIN: opened from the QR code, the page pairs by itself
 	pair_url() {
 		return url() + "#pin=" + config.pin;
@@ -535,7 +688,18 @@ class web_remote
 		http.route("GET", "/api/controls", this.handle_controls);
 		http.route("POST", "/api/edit", this.handle_edit);
 		http.route("GET", "/api/preview", this.handle_preview);
+		http.route("GET", "/api/clips", this.handle_clips);
 		http.route("GET", "/api/cuecall", this.handle_cuecall);
+		http.route("GET", "/api/scan", this.handle_scan_state);
+		http.route("POST", "/api/scan/begin", this.handle_scan_begin);
+		http.route("POST", "/api/scan/data", this.handle_scan_data);
+		http.route("POST", "/api/scan/finish", this.handle_scan_finish);
+		http.route("POST", "/api/scan/cancel", this.handle_scan_cancel);
+		//the pictures and the parts of a scan are bigger than the 1 MB a request may have by default
+		try {
+			http.max_request_bytes = WEB_REMOTE_MAX_REQUEST;
+		}
+		catch(e) {}
 		if(!http.start()) {
 			error = "Cannot open port " + config.port + (config.bind != "" ? " on " + config.bind : "") + " (in use by another program?).";
 			http = None;
@@ -575,7 +739,8 @@ class web_remote
 				"Cache-Control" = "no-cache",
 				"X-Content-Type-Options" = "nosniff",
 				"Referrer-Policy" = "no-referrer",
-				"Content-Security-Policy" = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'",
+				//(blob: for the scan page: the video the phone took is played from a blob to take its pictures)
+				"Content-Security-Policy" = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'",
 			],
 			body = f.body,
 		];
@@ -797,6 +962,49 @@ class web_remote
 	}
 
 	//The next picture of a source after the frame the phone has (long poll: waits up to WEB_REMOTE_PREVIEW_WAIT_MS)
+	handle_clips(req, writer) {
+		requests++;
+		no = refuse(req);
+		if(no)
+			return no;
+		dev = device_of(req);
+		if(!jpeg)
+			return web_remote_error(501, WEB_REMOTE_NO_JPEG);
+		if(!within(preview_windows, dev.token, WEB_REMOTE_MAX_PREVIEWS, 1000))
+			return web_remote_error(429, "Too many pictures a second.");
+		view = req.query_params.geti("view") ? std.string(req.query_params.geti("view")) : "";
+		if(!clip_view(view))
+			return web_remote_error(404, "There is no such Clipview.");
+		after = req.query_params.geti("after") ? std.int(req.query_params.geti("after")) : 0;
+		end = std.millis_steady() + WEB_REMOTE_PREVIEW_WAIT_MS;
+		for(running) {
+			clips_wanted[view] = std.millis_steady();
+			if(clip_busy && clip_busy.state == 2)
+				encode_clip(clip_busy);
+			list = [];
+			for(k, p : clip_pics) {
+				if(p.view == view && p.n > after)
+					list.push_back(p);
+			}
+			if(list.size() > 0) {
+				//the oldest first: n goes up to the last one sent, the rest comes with the next request
+				list = web_remote_oldest(list, WEB_REMOTE_CLIP_ANSWER);
+				body = "{\"n\":" + list[list.size() - 1].n + ",\"pics\":[";
+				for(i = 0; i < list.size(); i++)
+					body += (i > 0 ? "," : "") + "[" + list[i].row + "," + list[i].col + ",\"" + list[i].jpeg + "\"]";
+				return [
+					status_code = 200,
+					headers = ["Content-Type" = "application/json", "Cache-Control" = "no-store", "X-Content-Type-Options" = "nosniff"],
+					body = body + "]}",
+				];
+			}
+			if(std.millis_steady() > end)
+				break;
+			std.sleep(15);
+		}
+		return [status_code = 204, headers = ["Cache-Control" = "no-store"], body = ""];
+	}
+
 	handle_preview(req, writer) {
 		requests++;
 		no = refuse(req);
@@ -838,6 +1046,123 @@ class web_remote
 			std.sleep(15);
 		}
 		return [status_code = 204, headers = ["Cache-Control" = "no-store"], body = ""];
+	}
+
+	// =========================================================================
+	// The scan of the venue (the page /scan; engine/stage/stage_scan.shio does the work)
+	// =========================================================================
+
+	//None when a scan request may go on, else the answer. write: it sends or changes something
+	refuse_scan(req, write) {
+		no = refuse(req);
+		if(no)
+			return no;
+		if(!scans)
+			return web_remote_error(501, "This VibeVJ takes no scans.");
+		if(!write)
+			return None;
+		if(!config.scan)
+			return web_remote_error(403, "Scans from phones are off in VibeVJ: Stage, Add, Scan with a phone.");
+		if(nanogui.show_mode())
+			return web_remote_error(409, "Show mode: no scans now.");
+		if(!within(scan_windows, device_of(req).token, WEB_REMOTE_MAX_SCAN_WRITES, 1000))
+			return web_remote_error(429, "Too many uploads a second.");
+		return None;
+	}
+
+	//What names a phone for its scans: its token (two phones of one kind paired in the same second have the same name
+	//and time). It stays in the job: what the phones and the queries see of a job (describe) has the name of the phone only
+	scan_owner(dev) {
+		return std.string(dev.token);
+	}
+
+	//The job of a request (by its id) when this phone began it, else None
+	scan_job(req, id) {
+		found = scans.job(std.string(id ?? ""));
+		if(!found || found.device != scan_owner(device_of(req)))
+			return None;
+		return found;
+	}
+
+	scan_state(owner) {
+		list = [];
+		for(j : scans.jobs()) {
+			d = scans.describe(j);
+			d.mine = j.device == owner ? 1 : 0;
+			list.push_back(d);
+		}
+		return [ok = 1, allowed = config.scan, show = nanogui.show_mode() ? 1 : 0, tools = scans.tools(), limits = scans.limits(), jobs = list];
+	}
+
+	handle_scan_state(req, writer) {
+		requests++;
+		no = refuse_scan(req, false);
+		if(no)
+			return no;
+		return web_remote_json(scan_state(scan_owner(device_of(req))));
+	}
+
+	handle_scan_begin(req, writer) {
+		requests++;
+		no = refuse_scan(req, true);
+		if(no)
+			return no;
+		b = body_of(req);
+		if(!b)
+			return web_remote_error(400, "Expected {name, kind}.");
+		dev = device_of(req);
+		made = scans.begin([name = arg_text(b, "name"), kind = arg_text(b, "kind"), order = arg_text(b, "order"), quality = arg_text(b, "quality"),
+			ext = arg_text(b, "ext"), device = scan_owner(dev), device_name = std.string(dev.name)]);
+		if(std.is_string(made))
+			return web_remote_error(400, made);
+		changed();
+		return web_remote_json([ok = 1, job = scans.describe(made)]);
+	}
+
+	//One picture or one part of a file: the body as it is (binary)
+	handle_scan_data(req, writer) {
+		requests++;
+		no = refuse_scan(req, true);
+		if(no)
+			return no;
+		found = scan_job(req, req.query_params.geti("id"));
+		if(!found)
+			return web_remote_error(404, "There is no such scan of this phone.");
+		n = req.query_params.geti("n") ? std.int(req.query_params.geti("n")) : -1;
+		res = scans.put(found, n, req.body);
+		if(std.is_string(res))
+			return web_remote_error(400, res);
+		return web_remote_json([ok = 1, frames = found.frames, bytes = found.bytes]);
+	}
+
+	handle_scan_finish(req, writer) {
+		requests++;
+		no = refuse_scan(req, true);
+		if(no)
+			return no;
+		b = body_of(req);
+		found = b ? scan_job(req, b["id"]) : None;
+		if(!found)
+			return web_remote_error(404, "There is no such scan of this phone.");
+		res = scans.finish(found);
+		changed();
+		if(std.is_string(res))
+			return web_remote_error(400, res);
+		return web_remote_json([ok = 1, job = scans.describe(found)]);
+	}
+
+	handle_scan_cancel(req, writer) {
+		requests++;
+		no = refuse_scan(req, true);
+		if(no)
+			return no;
+		b = body_of(req);
+		found = b ? scan_job(req, b["id"]) : None;
+		if(!found)
+			return web_remote_error(404, "There is no such scan of this phone.");
+		scans.cancel(found);
+		changed();
+		return web_remote_json([ok = 1, job = scans.describe(found)]);
 	}
 
 	// =========================================================================
@@ -1406,7 +1731,11 @@ class web_remote
 						layer_name = std.string(v.layer_controls[r].name.value());
 					rows.push_back([name = layer_name, cells = cells]);
 				}
-				views.push_back([id = v.uid, name = cvs.size() > 1 ? "Clipview " + (n + 1) : "Clipview", cols = grid.cols(), rows = rows]);
+				//the names the user gave the columns, "" for the others (the phone shows their number)
+				heads = [];
+				for(col = 0; col < grid.cols(); col++)
+					heads.push_back(col < v.column_names.size() ? std.string(v.column_names[col]) : "");
+				views.push_back([id = v.uid, name = cvs.size() > 1 ? "Clipview " + (n + 1) : "Clipview", cols = grid.cols(), heads = heads, rows = rows]);
 			}
 		}
 		//without an encoder the phones show no eye
@@ -1415,7 +1744,8 @@ class web_remote
 			for(s : preview_sources())
 				preview.sources.push_back([id = s.id, name = s.name]);
 		}
-		layout_text = [pages = page_list, clipviews = views, rev = controls_revision, edit = config.phone_edit, preview = preview].compact_string();
+		layout_text = [pages = page_list, clipviews = views, rev = controls_revision, edit = config.phone_edit, preview = preview,
+			project = web_remote_project(), pictures = jpeg ? 1 : 0].compact_string();
 		layout_at = t;
 		return layout_text;
 	}
@@ -1623,6 +1953,7 @@ class web_remote
 	//Render thread (engine on_frame_finished): makes the hidden shader of each picture a phone asks for, frees the
 	//ones nobody asked for since WEB_REMOTE_PREVIEW_IDLE_MS, follows a source whose picture changed
 	tick() {
+		clip_tick();
 		if(captures.size() == 0 && preview_wanted.size() == 0)
 			return;
 		now = std.millis_steady();
@@ -1766,6 +2097,176 @@ class web_remote
 		}
 		c.encoded = s;
 		c.encoding = 0;
+	}
+
+	// =========================================================================
+	// The pictures of the clips
+	// =========================================================================
+
+	//The clips of the views the phones look at: [[key, view, row, col, guid, live]]
+	clip_cells(now) {
+		if(clip_list_at > 0 && now - clip_list_at < 500)
+			return clip_list;
+		clip_list_at = now;
+		list = [];
+		here = std.json();
+		for(view_id, at : clips_wanted) {
+			v = clip_view(view_id);
+			if(!v || !v.grid)
+				continue;
+			for(r = 0; r < v.grid.rows(); r++) {
+				on = r < v.active_cells.size() ? v.active_cells[r] : None;
+				live_col = on ? on.col() : -1;
+				for(col = 0; col < v.grid.cols(); col++) {
+					cell = v.grid.get_item_at(r, col);
+					if(!cell || !cell.attr.trigger_btn || !cell.attr.item)
+						continue;
+					key = view_id + ":" + r + ":" + col;
+					here[key] = 1;
+					list.push_back([key = key, view = view_id, row = r, col = col, guid = std.string(cell.attr.item.guid), live = col == live_col ? 1 : 0]);
+				}
+			}
+		}
+		//the pictures of clips that are gone
+		gone = [];
+		for(k, p : clip_pics) {
+			if(!here.has(k) && clips_wanted.has(p.view))
+				gone.push_back(k);
+		}
+		for(k : gone)
+			clip_pics.erase(k);
+		clip_list = list;
+		return list;
+	}
+
+	//Render thread: one step of the round, see the head of this file
+	clip_tick() {
+		if(clips_wanted.size() == 0) {
+			if(clip_shader)
+				drop_clip_shader();
+			return;
+		}
+		now = std.millis_steady();
+		old = [];
+		for(k, at : clips_wanted) {
+			if(!running || now - at > WEB_REMOTE_PREVIEW_IDLE_MS)
+				old.push_back(k);
+		}
+		for(k : old)
+			clips_wanted.erase(k);
+		if(!jpeg || clips_wanted.size() == 0 || !engine.screen)
+			return;
+		if(!clip_shader) {
+			make_clip_shader();
+			return;
+		}
+		if(!clip_ready)
+			return;
+		if(clip_shader.rendering_enabled())
+			clip_shader.rendering_enabled(false);
+		if(clip_busy) {
+			if(clip_busy.state == 1)
+				clip_shader.pixel_buffer(); //-> clip_take
+			//nobody took it (the phone went away), or it never came back
+			if(now - clip_busy.at > 2000 && clip_busy.state != 3)
+				clip_busy = None;
+			return;
+		}
+		if(now - clip_last < WEB_REMOTE_CLIP_STEP_MS)
+			return;
+		//the one that waits longest, measured by how often it should come
+		best = None;
+		best_due = 1.0;
+		for(c : clip_cells(now)) {
+			p = clip_pics.has(c.key) ? clip_pics[c.key] : None;
+			due = 1000000.0;
+			if(p && p.guid == c.guid)
+				due = (now - p.at) * 1.0 / (c.live ? WEB_REMOTE_CLIP_LIVE_MS : WEB_REMOTE_CLIP_OLD_MS);
+			if(due > best_due) {
+				best_due = due;
+				best = c;
+			}
+		}
+		if(!best)
+			return;
+		clip_last = now;
+		v = clip_view(best.view);
+		cell = v && v.grid ? v.grid.get_item_at(best.row, best.col) : None;
+		pic = cell && cell.attr.item ? web_remote_picture(cell.attr.item) : None;
+		if(!pic) {
+			//a clip without a picture (a Phaser): its name on the phone, look again later
+			clip_pics[best.key] = [view = best.view, row = best.row, col = best.col, guid = best.guid, jpeg = "", n = 0, at = now];
+			return;
+		}
+		sz = picture_size(pic);
+		ratio = (sz[0] * 1.0 / sz[1]) / (WEB_REMOTE_CLIP_W * 1.0 / WEB_REMOTE_CLIP_H);
+		clip_shader.uniform("crop", vec2f(ratio > 1.0 ? 1.0 / ratio : 1.0, ratio < 1.0 ? ratio : 1.0));
+		clip_shader.input("src", pic);
+		clip_busy = [key = best.key, view = best.view, row = best.row, col = best.col, guid = best.guid, buf = None, state = 1, at = now];
+		clip_shader.render(false);
+	}
+
+	make_clip_shader() {
+		if(!capture_host)
+			capture_host = engine.screen.widget().visible(false).fixed_size(vec2f(8, 8));
+		clip_ready = 0;
+		clip_busy = None;
+		clip_shader = capture_host.shader();
+		clip_shader.fixed_size(vec2f(WEB_REMOTE_CLIP_W, WEB_REMOTE_CLIP_H));
+		clip_shader.size(vec2f(WEB_REMOTE_CLIP_W, WEB_REMOTE_CLIP_H));
+		clip_shader.fragment_source(WEB_REMOTE_CLIP_COPY);
+		clip_shader.render_size(vec2i(WEB_REMOTE_CLIP_W, WEB_REMOTE_CLIP_H));
+		clip_shader.output_component_format("uint8");
+		clip_shader.output_pixel_format("rgb");
+		clip_shader.pixel_callback([this](buf) {
+			this.clip_take(buf);
+		});
+		clip_shader.after_render([this]() {
+			this.clip_ready = 1;
+		});
+	}
+
+	drop_clip_shader() {
+		clip_busy = None;
+		clip_ready = 0;
+		if(!clip_shader)
+			return;
+		s = clip_shader;
+		clip_shader = None;
+		s.pixel_callback(None);
+		s.pixel_readback(false);
+		std.free(s);
+	}
+
+	clip_take(buf) {
+		if(!clip_busy || clip_busy.state != 1 || buf.size() != WEB_REMOTE_CLIP_W * WEB_REMOTE_CLIP_H * 3)
+			return;
+		clip_busy.buf = buf;
+		clip_busy.state = 2;
+	}
+
+	//The request of a phone encodes the picture (a worker thread does it). The same picture as before gets no new
+	//number: nothing to send. A black one neither (a clip that never played, or stopped): the last picture stays
+	encode_clip(c) {
+		c.state = 3;
+		picture = None;
+		encode = jpeg ? jpeg.encode : None;
+		try {
+			picture = encode ? encode(c.buf, WEB_REMOTE_CLIP_W, WEB_REMOTE_CLIP_H, WEB_REMOTE_CLIP_QUALITY) : None;
+		}
+		catch(e) {}
+		p = clip_pics.has(c.key) && clip_pics[c.key].guid == c.guid ? clip_pics[c.key] : [view = c.view, row = c.row, col = c.col, guid = c.guid, jpeg = "", n = 0, at = 0];
+		p.at = std.millis_steady();
+		if(picture && !(picture.size() < WEB_REMOTE_CLIP_EMPTY && web_remote_dark(c.buf))) {
+			text = std.base64_encode(picture);
+			if(text != p.jpeg) {
+				clip_count++;
+				p.jpeg = text;
+				p.n = clip_count;
+			}
+		}
+		clip_pics[c.key] = p;
+		clip_busy = None;
 	}
 
 	//For the window and get_web_remote: what the preview did since the first picture started (frames: pictures sent,

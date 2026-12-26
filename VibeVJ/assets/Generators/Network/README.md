@@ -12,6 +12,9 @@ Network generators enable communication with external devices and systems over n
 |-----------|-------------|
 | **ArtnetReceiver.asset** | Artnet protocol receiver |
 | **ArtnetSender.asset** | Artnet protocol sender |
+| **LEDController.asset** | One of our own LED controllers (ESP32): its scenes, beat and automatic show, animations recorded from what VibeVJ sends, the LED Mapper layout and backups, the phone page |
+| **HueEntertainment.asset** | Philips Hue lamps of an entertainment area, live from a picture or from colours (Hue Entertainment stream, native package `hue`) |
+| **HueSwitch.asset** | Philips Hue lights and plugs on and off (any light, also ones that cannot dim or change colour), a linkable button each |
 | **SpoutReceiver.asset** | Spout2 protocol receiver |
 | **NDIReceiver.asset** | NDI video receiver |
 | **ProlinkBridge.asset** | CDJ tempo, beats, memory cues and track titles from DJ Watch over USB; syncs the timeline |
@@ -25,6 +28,40 @@ Network generators enable communication with external devices and systems over n
 - Supports both sending and receiving
 - Commonly used for lighting control integration
 - Universe and address configuration available
+
+### LEDController (our own controllers)
+- Talks to `data/show.shio` of the firmware (`_microcontroller/esp_shizoscriptV3` in the source repo, its README has the
+  commands): ShizoNet gets `led_info`, `led_control`, `led_clip_*`, `led_backup_*`, `led_store_*`. `src/led_link.shio`
+  has the connection (one worker thread, a poll every 0.7 s), the recorder and the backup, without any user interface
+- The controls follow the controller. A control sends only a change made here, and the status leaves it alone for 1.5 s
+  after that. The project saves only which controller it is (`save_state`: MAC and name)
+- The recorder reads the Art-Net buffer of the node (`node.get_artnet_buffer(universe, start, size)`), so it records what
+  goes out, whichever generator sends it; 16 frames per beat with the timeline, else 30 per second
+- *Outputs to LED Mapper*: output k starts at universe k x (universes of the longest output), colours R G B (W) (CW): the
+  controller sorts them into the order of its LEDs
+- Queries: `get_controller` (status), `control_controller` {change: {scene, clip, master, blackout, ...}}
+- Tests without hardware: `_testing/led_controller_link.shio`; `_testing/esp32_web/serve.shio 8090 net` is a simulated
+  controller that VibeVJ finds on the network. Start it before VibeVJ: it needs UDP 6454
+- User docs: wiki `LED-Controller.md`
+
+### Philips Hue (HueEntertainment)
+- The Hue Entertainment API: the bridge streams to the lamps of an entertainment area (made in the Hue app) while an app
+  holds a DTLS 1.2 session to it (PSK = the client key of the pairing, UDP 2100, HueStream v2 packets, RGB 16 bit)
+- The native package `hue` (`modules/shzmodule_hue` in the source repo, OpenSSL) does the network on threads:
+  `hue.request()` (HTTPS to the bridge, its certificate is self-signed), `hue.discover()` (mDNS + discovery.meethue.com),
+  `hue.stream()` (starts and stops the area itself, sends the latest colours 50 times a second, starts again after an
+  error)
+- The asset: pairing (link button), the areas of CLIP v2 with the positions of their channels, colours from a video
+  router picture (32 x 18 read back, 3 x 3 pixels per lamp) or from the colour row of each channel, brightness,
+  saturation, smoothing, the blackout master. The keys are saved with the project (save_state)
+- Without a bridge: `modules/shzmodule_hue/test/run.sh` builds a fake bridge (`/tmp/hue_test_fake_bridge --press-after 2`);
+  type `127.0.0.1:<https port>` as Bridge IP. The stream goes to UDP 2100 of the bridge IP, so start the fake with
+  `--dtls-port 2100` for the asset
+- HueSwitch: the lights of `GET /clip/v2/resource/light`, a button `ON` per light (group `light_<id>`), `PUT .../light/<id>`
+  `{"on":{"on":..},"dynamics":{"duration":0}}` when a button differs from what the bridge has: one command per 100 ms,
+  at most 3 on their way, the waiting lights take turns, a failed command is sent again. The entertainment API takes
+  only colour lamps, so on / off lamps and plugs need this one (2026-11-26)
+- User docs: wiki `Output-and-Devices.md#philips-hue`, `#philips-hue-on-and-off`
 
 ### Spout
 - SPOUT2 video sharing protocol (Windows/macOS)

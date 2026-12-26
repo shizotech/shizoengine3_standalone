@@ -11,7 +11,7 @@ the part you are working on.
 
 ## Open the timeline
 
-1. Start a new project and click the *Patchview* tile (the timeline needs no view, but its picture has to go somewhere).
+1. Start a new project and click *Patchview* at the bottom of the start screen (the timeline needs no view, but its picture has to go somewhere).
 2. Drag the bar at the bottom of the window up, or click its chevron. The timeline opens.
 3. Set *View* in the bar to *Timeline*. You see the ruler (numbers are beats, one every bar) and the lanes.
 4. Click *BPM* and type the tempo of your song, for example 128. Press Enter.

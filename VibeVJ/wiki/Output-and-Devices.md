@@ -1,7 +1,7 @@
 # Output and devices
 
 How the picture leaves VibeVJ (a display or projector, NDI, Spout, other generators) and how VibeVJ talks to lights
-(Art-Net, fixtures, LED mapping) and to the DJ booth (Prolink).
+(Art-Net, Philips Hue, fixtures, LED mapping) and to the DJ booth (Prolink).
 
 ![The sidebar tab Devices with Network and Fixtures open, next to a shader on its Control tab with Outputs open: Monitor, Video router, Spout and NDI stream](media/output-devices.png)
 
@@ -13,7 +13,9 @@ Every shader generator can send its picture out. A simple way is the shader *out
 2. Link the *Out* port of your [Clipview](Clipview.md#the-parts) (or of any generator) into the input of *output*.
    See [Ports](Linking.md#ports).
 3. On the tab *Control*, open *Outputs* › *Monitor*.
-4. Choose the *Display mode* first: *Fullscreen* or *Window* (a window without a frame).
+4. Choose the *Display mode* first: *Fullscreen* or *Window* (a window without a frame: drag it by its
+   picture to move it, drag an edge or corner to resize it; in
+   [show mode](Timeline.md#show-mode) a drag on the picture does nothing).
 5. Choose the *Display*: *Display 1*, *Display 2* …, each with the name of the display, its resolution and its role
    (*Control* or *Output*, see [Settings › Display](Settings.md#display)). The output opens there.
    With *Size* *Custom* (tab *Settings*), *Width* and *Height* are set to the resolution of that display. With *Size*
@@ -21,7 +23,12 @@ Every shader generator can send its picture out. A simple way is the shader *out
 6. *Picture*: what happens when the picture and the display have another shape. *Stretch* (the standard) fills the
    display and distorts the picture, *Fit* shows all of it with black bars, *Fill* fills the display and cuts the
    edges off.
-7. To stop, set *Display* to *Off*. Closing the output window does the same.
+7. To stop, set *Display* to *Off*. Closing the output window does the same. When the output covers the display VibeVJ
+   itself is on, Esc closes it (a line at the top says so for a few seconds).
+
+The keys of the program work in an output window too: Ctrl + B, Space, T and the others. With the
+[command palette](Shortcuts-and-Tips.md#the-command-palette) you get to these settings without looking for them: Ctrl +
+K, then *Picture to a display or projector*.
 
 *Display mode* and *Picture* can be changed while the output shows.
 
@@ -48,7 +55,7 @@ stand still while nothing shows the shader.
 | Section | Controls | What it does |
 |---|---|---|
 | *Monitor* | *Display mode*, *Display*, *Picture* | Picture on a display, see above. |
-| *Video router* | *Enable router*, *Video router name* | Offers the picture to other shaders by name. In another shader, open *Inputs*, then the input, and pick the name from the list. *No Input* clears it. |
+| *Video router* | *Enable router*, *Video router name* | Offers the picture under a name of your own. You do not need it to use this shader elsewhere: open *Inputs* in the other shader, then the input, and pick it from the list by the name of the shader. A clip inside a Clipview is in the lists only with its router on. *No Input* clears the input. |
 | *Spout* / *Syphon* | *Enable Spout*, *Spout name* (on macOS *Syphon*) | Sends the picture to other programs on the same computer: Spout on Windows, Syphon on macOS (Resolume, MadMapper, VDMX, OBS list it as *VibeVJ - <name>*). |
 | *NDI stream* | *Enable NDI*, *NDI name* | Sends the picture over the network as NDI. |
 | *Save screenshot* | (a button) | Saves the picture as a PNG in its render size (*Settings* › *Size*), not the size of the preview, into the folder `screenshots` of VibeVJ: `<shader>_<date>_<time>.png`. The PNG is opaque; a float picture is cut off at 1. The tooltip of the button then names the file. Link it to a MIDI key to take screenshots during a show. |
@@ -95,7 +102,7 @@ goes black at once:
 - the brightness and colour channels of your [fixtures](#fixtures) and every [LEDMapper](#ledmapper).
 
 Pan, tilt, gobos and the other channels of a fixture stay where they are, so moving heads do not swing. The views in
-VibeVJ keep showing everything, so you see what will come back. The button is marked while the blackout is on.
+VibeVJ keep showing everything, so you see what will come back. The button is red while the blackout is on.
 
 Press Ctrl + B or the button again: the outputs come back with a fade, one second at the start. Change it in
 [*Settings* › *Output* › *Blackout*](Settings.md#output).
@@ -191,6 +198,65 @@ them (ArtPoll, ShizoNet), sends the Art-Net sync over them, and only accepts nod
 
 The list shows every card with its address, "virtual" and "down" where that applies. *Refresh* reads the cards again,
 e.g. after plugging in a USB network adapter. The choice belongs to this computer: it is the same for every project.
+
+## Philips Hue
+
+The generator *HueEntertainment* (`Generators` › `Network`) plays on Philips Hue lamps live: each lamp of an
+entertainment area takes the colour of the picture where it stands, or a colour of its own, up to 50 times a second
+(the Hue Entertainment stream, like Hue Sync). It needs a Hue Bridge (the square one, v2) on the same network and an
+entertainment area made in the Hue app: *Settings* › *Entertainment areas*, where you also place the lamps around the
+screen. Only colour lamps can be in an entertainment area: for lamps and smart plugs that only switch on and off, see
+[On and off](#philips-hue-on-and-off) below.
+
+1. *Find* looks for bridges on the network (3 s) and lists them; pick yours. Or type its IP into *Bridge IP* (Hue app ›
+   *Settings* › *Bridges* › ⓘ).
+2. Press the round button on top of the bridge, then click *Pair* within 30 s. The line under the status says "paired".
+   The keys of the bridge are saved with the project; a new project with the same bridge in the same session does not
+   pair again.
+3. Pick the area in the list (*Reload areas* after a change in the Hue app). A row *Channel n* appears for each
+   channel of the area.
+4. Switch *Stream* on (MIDI-mappable, ID `STREAM`). Off, the lamps go back to what they showed before.
+
+*Colour*:
+
+- *Source* › *Picture*: the lamps follow a picture picked in the list below (switch
+  *Video router* on for the output or a layer). Left to right in the area is left to right in the picture; *Up the
+  picture* says which position goes up and down it: *Height* (lamps around a screen) or *Depth* (lamps on the floor,
+  the front ones take the top). The colour of each lamp shows in its *Channel* row, which can be
+  [linked](Linking.md) on to other things.
+- *Source* › *Colours*: each lamp takes the colour of its *Channel* row: set it, or link a colour into it (e.g. from
+  *ColorSelector*).
+- *Brightness* is the master of the lamps, *Saturation* makes pale video colours stronger (lamps show them weakly),
+  *Smoothing* lets the lamps glide instead of flickering with fast cuts. *Updates a second*: restart *Stream* after a
+  change; the bridge passes about 25 a second to the lamps.
+- The [Blackout](#blackout) takes the lamps to black too.
+
+Good to know:
+
+- Only one app can stream to an area. Hue Sync or the Hue app (*Sync*) take it over; the status then says "the bridge
+  ended the stream" and VibeVJ tries again every few seconds.
+- The bridge must be reachable over UDP port 2100 and HTTPS (443). *Find* asks the network (mDNS) and the Hue
+  discovery service on the internet; on a network without internet, or with the bridge behind another network card,
+  type its IP.
+- "no answer from the bridge on UDP port 2100": the keys are wrong (pair again) or a firewall blocks it.
+
+### Philips Hue on and off
+
+The generator *HueSwitch* (`Generators` › `Network`) switches the lights of a Hue bridge on and off: every lamp and
+smart plug the Hue app shows, also the ones that cannot dim or change colour. *Find*, *Bridge IP* and *Pair* work as
+in *HueEntertainment*; a bridge paired in one of the two is paired in the other.
+
+- After pairing, *Lights* has a button per light of the bridge, showing what the light does now. Click it, or
+  [link](Linking.md) a beat pulse, a cue or a MIDI pad into it: on from 0.5. Each button is MIDI-mappable.
+- *All* switches every light; each one can be switched by itself after it.
+- *Reload lights* after adding or renaming lights in the Hue app.
+- The [Blackout](#blackout) switches the lights off and back on.
+- The buttons are saved with the project: loading it sets the lights as they were saved.
+- With the power button off, nothing is sent and the lights keep what they have.
+
+It goes over the normal Hue API, not the Entertainment stream: the bridge takes about 10 commands a second, and a lamp
+switches about 0.1 to 0.3 s after its button. Switching faster than that (a strobe) does not reach the lamps; the
+generator then sends only the latest state.
 
 ## Fixtures
 
@@ -492,15 +558,57 @@ for.
 | *MaskTransform* | One mask or warp surface between an *In* and an *Out*. |
 | *MaskDraw* | A mask drawn with the mouse over a photo of the building: rectangles, ellipses, polygons with curves, freehand and a magnetic lasso that follows the edges of the photo; shapes can be animated, follow a moving video and come from an SVG. Its *Mask* goes into the mask port of a mapping shader. See [drawing a mask](#drawing-a-mask-maskdraw). |
 
-Their inputs list every picture that is offered by a *Video router*: a shader, a [video](Video.md#controls) or a
-receiver with its router on. Shaders made for mapping real objects with a mask (light along the outlines, smoke
+Their inputs list every picture that runs: a shader, a [video](Video.md#controls), the
+[Clipview](Clipview.md), a camera or a receiver, by its name (a second *Plasma* is *Plasma 2*), and what a *Video
+router* offers under a name of its own. The clips inside a Clipview are not in the list; switch on the *Video router*
+of a clip to offer it. Shaders made for mapping real objects with a mask (light along the outlines, smoke
 between the objects, each window of a facade on its own, test patterns, edge blending) are described in
 [Projection mapping building blocks](#projection-mapping-building-blocks).
 
+### MapLab
+
+An empty MapLab has one button: *Start with one output* makes an output that shows the whole picture as one slice. Its
+input is the Clipview when there is one, else the first shader or video that runs. From there:
+
+**The three steps at the top** say what is missing between the picture and the wall: *Picture* (pick it right there),
+*Slices*, *Display* (pick the display of the output right there; a click on the card opens its other ways out).
+
+![MapLab with three slices fitted onto the sides of a box: the steps at the top, inputs, slices and outputs on the left, the test picture in the middle, the settings of the selected slice on the right](media/maplab.png)
+
+**Fit a slice onto a surface:**
+
+1. Switch on *Test picture* (T): every slice shows a grid with its number, on the projector too. The selected one is the
+   bright one.
+2. *Corners* (C): drag the four corners of the slice onto the corners of the surface. They go anywhere, and with *Snap*
+   they stick to the corners of the other slices and the edges of the output. The arrow keys move the last corner by a
+   pixel, with Shift by ten.
+3. For a bent surface *Grid* (G): *Finer grid* on the right (or the numbers under *Grid*) gives more points, the picture
+   stays where it is. *Straighten* goes back to a rectangle.
+4. Switch the test picture off.
+
+| | What it does |
+|---|---|
+| *Move* (V) | Moves a slice, or resizes it at its corners; Shift keeps its proportions, Ctrl + drag takes a copy with all its settings along. The arrow keys move it by a pixel. |
+| *Snap* | *Move* sticks to the edges and the middle of the outputs, to the other slices and to a grid of *Snap px*. A click moves nothing. |
+| Tab, Ctrl+D, Delete, Esc | The next slice (Shift: the one before), a copy of it, remove it, select nothing. |
+| *Fit view* (F) | All outputs in the view. The mouse wheel zooms, the right mouse button moves the view. |
+
+- The list on the left has the inputs with their slices and the outputs. The **eye** hides a slice, **S** (solo) shows
+  only this one. The settings of what is selected are on the right, with its place and size in pixels.
+- *+ Slice* adds a slice of the selected input: the first one fills the output, the next ones start in its middle.
+- *Perspective* lays the picture into the four corners as on a wall seen from the side. It is on for new slices and off
+  in projects from before December 2026, which look as they did. A slice with a grid does not use it.
+- *+ Eco*: a slice that needs less of the graphics card, without corners, grid, test picture and *Transform*. It can be
+  placed, masked and mixed like any other.
+- *Blend* says what happens where slices lie on top of each other. *Add*, the start, makes them brighter; *Normal*
+  covers what is below. *Up* and *Down* change the order.
+- **Ctrl+Z takes back** every change: a slice, input or output that was added, removed or moved, and each drag of a
+  grid point. What comes back has its values, links and MIDI mappings.
+
 ### The outputs of MapLab
 
-Under its name each output shows a small live picture of what goes out of it (after its effects); a click on it opens
-the output like its arrow does. Open an output with its arrow (right column of MapLab). Besides *Width*, *Height* and
+Under its name each output shows a small live picture of what goes out of it (after its effects); a click on it
+selects the output, its settings are on the right. Besides *Width*, *Height* and
 *Edge Smooth* it sends its picture on, without a shader generator in between:
 
 | Section | What it does |
@@ -541,7 +649,7 @@ console moves the slices with its [Art-Net mapping](#art-net-mapping) as it move
 ![MapLab with three slices tinted by a rainbow of the Phaser over their virtual lamps; above, FixtureState shows the colours of the lamps and FixtureGlow draws them](media/virtual-fixtures.png)
 
 1. Make the slices in MapLab and place them.
-2. Click *Lamps for slices* at the top: every slice without a lamp gets a virtual lamp of the type
+2. Click *Lamps for all slices* in the settings of a slice: every slice without a lamp gets a virtual lamp of the type
    `Fixtures` › `Virtual` › *ProjectionZone*, named after the slice, and a group *MapLab slices* with them from left
    to right. On the stage plan they stand upstage (3 m high), across the width of the rig, where the slices are in the
    outputs: a Phaser *Left to right* runs through lamps and slices as one.
@@ -550,10 +658,10 @@ console moves the slices with its [Art-Net mapping](#art-net-mapping) as it move
 
 - The colour of the lamp times its dimmer tints the slice in every output: full and white leaves it as it is, black
   hides it. New virtual lamps start at full and white, so the slices look as before until an effect moves them.
-- The list under *Blendmode* in the settings of a slice picks its lamp: *No lamp*, or any lamp of the fixture setup.
+- The list under *Lamp* in the settings of a slice picks its lamp: *No lamp*, or any lamp of the fixture setup.
   A slice can follow a real lamp too (a par next to the screen): it takes the colour the par is sent.
 - A virtual lamp needs no node and is not red for it in the fixture setup. Give it a node and it is sent as well.
-- Clicking *Lamps for slices* again adds lamps only for new slices, puts the group in order again and places the lamps
+- Clicking *Lamps for all slices* again adds lamps only for new slices, puts the group in order again and places the lamps
   where the slices are now.
 - Besides *Dimmer* and *Colour* a ProjectionZone has *Pan*, *Tilt*, *Zoom*, *Rotate* and *Strobe*: they move, zoom,
   turn and flash the picture in the slice on top of its *Transform*. In the middle (*Strobe* 0) the slice is as before.
@@ -564,33 +672,54 @@ console moves the slices with its [Art-Net mapping](#art-net-mapping) as it move
 
 ### LEDMapper
 
-![The LEDMapper: the layout and the library on the left, the picture with a line and a curve in the middle and the channels of their universe under it, the settings of the selected group on the right](media/ledmapper.png)
+![The LEDMapper: the three steps at the top, all of them ticked; the layout and the library on the left, the picture with strips along its edges, a panel, a ring and a hexagon in the middle and the channels of their universe under it, on the right what goes out](media/ledmapper.png)
 
 The LEDMapper takes the colours for your LEDs from a picture. Each **segment** is one strip with its own number of
-LEDs, drawn where it is in the picture: a line, a curve, or a matrix with several rows. A **group** is what one node
-gets (its segments one after the other), a **scene** is a set of groups with a master.
+LEDs, drawn where it is in the picture: a line, a curve, a ring, a frame, or a panel with several rows. A **group** is
+what one node gets (its segments one after the other), a **scene** is a set of groups with a master.
 
-1. Pick the picture in *Input* (every shader, video or receiver whose *Video router* is on).
-2. Drag on the picture: a new LEDMapper starts with *Line*. *Curve* draws a curve. A scene and a group are made for the
-   first segment; the group goes to the first node found. Or click a preset in the *Library* on the left.
-3. Click the segment: on the right set *LEDs*, *Rows* (a matrix), *Colours* (the order of the colour channels; many
-   strips are *GRB*) and *White channel* for RGBW LEDs.
-4. Click its group in the *Layout* on the left: *Node*, *Universe* and *Address* of the first LED. The segments of a
-   group follow one after the other.
-5. Switch on *Test*: the selected segment, group or scene is white on the real LEDs and everything else black, to find
-   a strip in the rig.
-6. *On the stage* in the settings of a group puts its LEDs into the 3D views of the [stage](Stage.md#leds-on-the-stage)
+At the top are the **three steps** from the picture to the light. Each gets a tick when it is done, and says what is
+missing when it is not:
+
+1. **Picture**: pick it in the list there. The Clipview, any shader, video, camera or receiver that runs, or an output
+   of MapLab. Or drag a shader or a video from the *Assets* tab onto the LEDMapper: it starts beside it and is its
+   picture.
+2. **Layout**: drag on the picture where your strip is. A new LEDMapper starts with *Line*; a scene and a group are made
+   for the first segment. Then click the segment and set *LEDs* on the right, or its [strip type](#strip-types-and-white-leds) and its length. Or click a preset in the *Library* on the
+   left.
+3. **Node**: the group goes to the first Art-Net node found, a further group starts on the next universe nothing is sent
+   to. When a node is missing, or two strips are on the same channels, the step says so and has a button: *Fix* gives
+   the groups without a node one and moves what overlaps to free channels (Ctrl+Z takes it back), *Show* selects what
+   you have to decide yourself.
+
+![Step 3 of the LEDMapper is red: some segments are on channels something else uses, with the button Fix beside it](media/ledmapper-fix.png)
+
+Then check it on the real LEDs:
+
+- *Test* lights the selected segment, group or scene and leaves everything else black, to find a strip in the rig. The
+  list beside it has the colour: white, red, green, blue, or *Chase*, a dot that runs the way the data runs.
+- Wrong colours: *Find the order…* in the settings of the segment. The strip lights in one colour, you click the one you
+  see, twice, and the order of its *Colours* is known (many strips are *GRB*). *Use for group* sets it for all
+  segments of the group.
+- With no group or segment selected the right side lists **what goes out**: each node with its strips, universes and addresses. Click
+  a row to select it.
+- *On the stage* in the settings of a group puts its LEDs into the 3D views of the [stage](Stage.md#leds-on-the-stage)
    and the fixture setup, where they show the colours they are sent. There the group can also take its colours from
    the picture projected onto where its LEDs stand, or from a 3D effect ([Colours](Stage.md#colours-of-the-leds-on-the-stage)).
 
 | On the picture | What it does |
 |---|---|
-| *Select* (V) | Click a segment to pick it. Drag it, its ends, or the square handle of a curve. Delete removes it, Ctrl+D duplicates it, R reverses it. The arrow keys move it (or the selected group) a cell of the grid with *Snap*, else a pixel (Shift: ten). |
+| *Select* (V) | Click a segment to pick it. Drag it, its ends, or the square handle of a curve. Delete removes it, Ctrl+D duplicates it (the copy gets the channels after the others), R reverses it. The arrow keys move it (or the selected group) a cell of the grid with *Snap*, else a pixel (Shift: ten). |
 | *Line* (L), *Curve* (C) | Drag to draw a segment into the selected group. Its LEDs and colours are those of the segment before. Esc or the right mouse button: back to *Select*. |
-| *Transform* (T) | Moves and scales the whole selected group (drag the corners or the middle); *Angle* in its settings turns it. |
+| *Panel* (P) | Drag over the place of an LED panel: a matrix, its *LEDs* and *Rows* on the right. The handle at its edge makes it deeper or flatter. |
+| *Ring* (O) | Drag a ring of LEDs. *Form* on the right makes it a frame (round a picture, a door), a triangle, a pentagon, a hexagon or an octagon; *Begins at °* is where its first LED is, clockwise from the top. |
+| *Transform* (T) | Moves and scales the whole selected group: the box around its LEDs. Drag the middle to move it, a corner to scale it (the opposite corner stays); the round handle above it turns it (with *Snap* in steps of 15°), as *Angle* in its settings does. |
+| *LEDs* (the eye at the top right) | On: the picture is dark and the LEDs shine in their colours, as in the room. Off: the picture as it comes in. |
 | *Snap*, grid | Ends snap to a grid of this many cells across the picture. |
 | *Addresses* | Shows the first and the last DMX address of each segment. |
 | *Channels* | Shows the channels of the universe of the selection under the picture (below). |
+| Ctrl+Z, Ctrl+Y | Take back and repeat a change of the layout: segments, groups, scenes, their settings and addresses. |
+| Mouse wheel, right mouse button | Zoom and move the picture. It fits the area until you do. |
 
 **Where the data starts.** The big dot is the first LED, the arrow the direction of the data. *Reverse* (R) turns it
 around; *Zigzag rows* makes every second row of a matrix run back, as most LED panels are wired.
@@ -604,9 +733,10 @@ changes. A segment whose address comes from a lamp cannot be dragged: drag the l
 the universe before and after.
 
 **Addresses.** The first and last address of the selection are under its settings. A segment can have its *Own
-address* (the next ones follow it). *Spacing* in the group: 0 = each segment right after the one before, otherwise
+address* (the next ones follow it). *Use the next free address* finds the first channels of the node that nothing else
+sends to. *Spacing* in the group: 0 = each segment right after the one before, otherwise
 the channels from the start of one segment to the start of the next (512: a universe each). *Whole pixels per
-universe* fills a universe with whole LEDs only (170 RGB, 128 RGBW), as many nodes expect. A segment is red when
+universe* fills a universe with whole LEDs only (170 RGB, 128 RGBW, 102 RGBWW), as many nodes expect. A segment is red when
 another one writes the same channels of its node: in this LEDMapper, in another LEDMapper, or a lamp of the
 [fixture setup](#set-up-your-lamps) it is not meant for. The status under the picture counts them, and the settings
 of the segment say what it overlaps with.
@@ -616,7 +746,8 @@ of the segment say what it overlaps with.
 **Lamps of the fixture setup.** A group's *Output* can be a *Lamp of the setup* instead of a node, and a segment can
 have a *Lamp*: the address then comes from the lamp and follows it when you re-address the lamp. *Add these lamps*
 in the settings of a scene makes a group of all lamps of a group or type that have colour channels, one segment per
-lamp, placed as they hang on the stage plan.
+lamp, placed as they hang on the stage plan. A group or segment whose lamp was removed from the setup sends nothing, its
+settings say so.
 
 **Masters and switching off.** Under the picture is a *Master* slider per scene (link it or map it to MIDI). The eye
 in the *Layout* switches a scene or group off: it is not sent at all. *Brightness* in a group scales its LEDs.
@@ -631,7 +762,44 @@ selected group; one is made when there is none), × deletes it. Presets can also
 | *LED Radius* | 0: each LED takes the pixel under it. More: the average of a circle of this many pixels. |
 | *LED Smoothing* | Changes fade over a few frames. |
 | *Analog Mode* | Smoothing like a light bulb: up quickly, down slowly. |
+| *Softer dark colours* | LEDs are too bright in the dark parts of a picture. On, they follow it as a screen does (gamma 2.2). |
+| *Power* | *mA per LED* (at full white) and *Volt* of your strips: the status under the picture shows about how many watts they take now. A segment with a [strip type](#strip-types-and-white-leds) takes the values of its type. *Limit (watt)*: what your power supply can give; a brighter picture is dimmed to stay below it. 0: no limit. It is an estimate from the colours that are sent, no replacement for a fuse. |
 | *Width*, *Height* | Size of the picture the segments are drawn on. |
+
+#### Strip types and white LEDs
+
+![Settings of two segments: an SK6812 RGBW strip, 60 LEDs per metre and 2.5 m long, and a frame of WS2805 RGBWW, with the choice of its white](media/ledmapper-strips.png)
+
+*Strip* in the settings of a segment says what strip it is. That sets the order of its colours, its white LEDs and what
+it takes in watts, and gives it two more settings: *LEDs per m* (30, 60, 96, 144 or any other number) and *Length m*.
+They give the *LEDs*. Another number of LEDs per metre, or another type, keeps the length.
+
+| *Strip* | |
+|---|---|
+| *Any strip* | No type: *LEDs*, *Colours* and *White* set by hand. |
+| *WS2812B* | 5 V, RGB. The usual strip. |
+| *SK6812 RGBW* | 5 V, RGB and a white LED. |
+| *WS2815* | 12 V, RGB, for long runs. |
+| *WS2811 12 V* | 12 V, RGB, three LEDs light together. They count as one in *LEDs*. |
+| *WS2805 RGBWW* | 24 V, RGB and a warm and a cold white, six LEDs light together. |
+
+**Your own types.** Set the segment as your strip needs it, click **+** beside the list, give it a name, its LEDs per
+metre, how many LEDs light together, and the mA of those LEDs with every colour on (data sheet or shop page). It is in
+the list from then on. The bin beside it deletes it, segments that use it stay as they are. The values of the types that
+come with VibeVJ are typical ones: strips with the same name differ.
+
+**White.** *One (RGBW)* sends 4 channels per LED (red, green, blue, white), *Two (RGBWW)* 5 (red, green, blue, warm
+white, cold white). *White is* says what the white LED does:
+
+- *Clean*: the white part of a colour comes from the white LED instead of from red, green and blue. A real white, and
+  less power.
+- *Bright*: the white LED shines on top of the colours.
+- *Only colours*: the white LED stays dark.
+- *Only white*: just the white LED, as bright as the picture.
+
+*Tone* of two whites is a mix, or *By the colour*: a reddish white in the picture is warm, a bluish one cold. When a red
+picture lights the white LEDs, switch on *White comes first (WRGB)*; when a warm picture lights the cold ones, *Cold
+white before warm*.
 
 #### Camera scan
 
@@ -1192,14 +1360,18 @@ Two generators in `Generators` › `Network` read the CDJs through **DJ Watch**,
   master deck, and *Low* / *Mid* / *High* from the waveform.
   - *Sync timeline* (on at the start) makes the [timeline](Timeline.md#sync-the-timeline-from-audio) follow that deck
     while it plays.
-  - *Tempo from* (section *Settings*): which deck. *Auto* takes the master deck, else the deck on air and playing, else
+  - *Tempo from*: which deck. *Auto* takes the master deck, else the deck on air and playing, else
     a playing one; or a fixed deck 1-6 ([which deck](Lighting-Desk.md#which-deck-gives-the-tempo)). The timeline passes
     its tempo on to lighting desks and Ableton Link ([Timeline](Timeline.md#tempo-to-lighting-desks-and-ableton-link)).
   - *Bar lock* (on at the start) also puts the bar on its downbeat.
-  - *Phase offset* moves the beat earlier or later; *Pulse length* sets how long the pulses last (10 to 1000 ms).
+  - Section *Timing*: *Phase offset* moves the beat earlier or later; *Pulse length* sets how long the pulses last (10 to 1000 ms).
   - The section *Mixer* has the *Crossfader* and, for channels 1 to 4 of the DJ mixer, *Ch n fader*, *Ch n VU*,
     *Ch n EQ low* / *mid* / *high*; the section *Deck* has *Fader* and *VU* of the channel of the deck it follows. See
     [Mixer data](#mixer-data).
+  - *Loop* and *Loop length* (section *Deck*): the deck it follows plays a loop, and how long it is in beats. The length
+    comes from the CDJ-3000 generation and Denon players; older CDJs only say that a loop runs.
+  - *Bass out* (section *Mixer*) is 1 while the DJ has turned the bass down on every channel that is heard: hold the light
+    back, and let it go when it falls to 0. It needs [Mixer data](#mixer-data).
   - *Now playing* (section *Deck*) is the number of the deck whose track the audience hears, with its title in the
     line below ([History and playlist](#history-and-playlist)).
 - With either of them, the [lighting desk](Lighting-Desk.md#dj-link-phrases) plays cues on the phrases of the master
@@ -1208,31 +1380,34 @@ Two generators in `Generators` › `Network` read the CDJs through **DJ Watch**,
   over TCNet: [Timecode from the decks](Timeline.md#timecode-from-the-decks), [TCNet](Timeline.md#tcnet).
 - **Prolink Decks** (*ProlinkDecks*) draws up to six decks with their artwork, waveforms, cues and phrases as a video
   output (*Out*). *Decks* *Auto* shows every player that is there; with five or six the deck panels sit in two rows.
-  - Each section *Deck 1* … *Deck 6* has *BPM*, *Beat*, *Low*, *Mid*, *High*, *Progress*, *Cue ramp*, *Playing*,
-    *On air*, *Phrase ramp*, *Buildup*, *Drop*, and from the mixer *Fader*, *VU*, *EQ low*, *EQ mid* and
+  - The section *Values of the decks* has one section per deck, *Deck 1* … *Deck 6*, with *BPM*, *Beat*, *Low*, *Mid*, *High*, *Progress*, *Cue ramp*, *Playing*,
+    *On air*, *Phrase ramp*, *Buildup*, *Drop*, *Loop*, and from the mixer *Fader*, *VU*, *EQ low*, *EQ mid* and
     *EQ high*. These are [pure outputs](Linking.md#pure-outputs): link from them, not into them.
   - When the mixer sends its faders, a thin bar at the left of each lane shows the channel fader (green while the deck
     is on air).
   - The section *History* lists the tracks that were played, with *Save CSV*, *Save TXT* and *Clear*, and how a
     track counts: *History rule*, *Now playing*, *Write playlist* ([History and playlist](#history-and-playlist)).
-  - *Time display* (section *Settings*) shows the *Remaining* time of each track (default) or the *Elapsed* time.
-  - The deck you hear is framed in green with a *Live* badge, like a playing clip. With a DJM on the network that is
+  - *Time display* (section *View*) shows the *Remaining* time of each track (default) or the *Elapsed* time.
+  - The deck you hear is framed in green with a green number, like a playing clip. With a DJM on the network that is
     every deck whose channel is open; without a mixer it is the tempo master while it plays, or the only deck that
     plays.
-  - Each deck shows its player number, the player model, the artwork, title and artist, the key (*Key 8A*), the BPM in
-    a box (filled light on the tempo master), the tempo in %, *Master*, *Sync* and *MT* (key lock, where the player
-    reports it: Denon), and the time with its tenths smaller; a green ▶ before the time while a deck plays. What has
-    already played is drawn darker.
+  - Each deck shows its player number, title, key and artist, the BPM in a box (filled light on the tempo master), the
+    tempo in % when it is not 0, *Loop* with its length in beats, *Sync* and *MT* (key lock, where the player reports it:
+    CDJ-3000 generation and Denon), and in the row below the
+    beat in the bar, the phrase and the cue with the beats that are left, and the time; a green ▶ before the time while a
+    deck plays. The artwork takes room only when there is one. What has already played is drawn darker.
+  - A running loop is marked in the waveform between its two ends. When the key is shifted, the key that sounds stands
+    behind the one of the track: "8A > 10A" (CDJ-3000 generation).
   - *Style* changes the colours of the waveforms (*CDJ* or *VibeVJ*); the background, texts and badges look like the
     rest of VibeVJ in both.
   - Keys on its picture: H shows the history, + and - zoom, 0 resets the zoom.
-  - *Output* sets the size of the picture: fixed sizes from 1920 x 1080 to 3840 x 1080 and flat strips, *Custom*
+  - *Output* (section *Picture size*) sets the size of the picture: fixed sizes from 1920 x 1080 to 3840 x 1080 and flat strips, *Custom*
     (*Width (px)* and *Height (px)*) or *Fit window* (the shape of the generator window, *Height (px)* high). The picture in the
     window takes the whole width of the window.
   - *Zoom* is the time across the waveforms at a width of 1920 px. A wider output shows more seconds at the same speed,
     most of them ahead of the playhead. The zoom bar under the picture shows the seconds you see.
 
-*Source* (in the section *Settings*) is *USB* (finds DJ Watch by itself, or set *Port*), *Demo* (plays a recorded
+*Source* (at the top of the generator) is *USB* (finds DJ Watch by itself, or set *Port*), *Demo* (plays a recorded
 set, no hardware), *Network* (a relay ESP32 over ShizoNet) or *Network card* (no DJ Watch, see
 [Without DJ Watch](#without-dj-watch-network-card)). The line at the top shows the connection ("DJ Watch
 connected") or what is wrong: the messages are on [Troubleshooting](Troubleshooting.md#esp32-not-found).
@@ -1265,7 +1440,7 @@ adapter.
    players.
 3. Windows: allow VibeVJ through the firewall for this network (the first start asks; tick *Private* and *Public*,
    the DJ network has no internet and counts as *Public*).
-4. In *Prolink Bridge* or *Prolink Decks*: *Settings* › *Source* › *Network card*. Leave *Network card (empty = auto)*
+4. In *Prolink Bridge* or *Prolink Decks*: *Source* › *Network card*. Leave *Network card (empty = auto)*
    empty: VibeVJ listens on all cards, sends nothing, and takes the card on which the first CDJ shows up. Or type the
    name of the card (Windows: "Ethernet 2" as in the network settings; Linux: eth1; macOS: en7) or its address.
 5. The line at the top shows "Looking for CDJs on all network cards…", then "Network card Ethernet 2: joining the DJ
@@ -1276,7 +1451,8 @@ adapter.
 | *Network card (empty = auto)* | The card in the DJ network: name or address. Empty: the card on which CDJs show up. |
 | *Listen only* | Send nothing into the DJ network. VibeVJ then gets only tempo and beats (and the mixer's on air), no titles, waveforms, cues or play state. For setups where a DJ does not want anything new in the network. |
 
-Both generators share one connection: a different card in one of them switches it for both.
+Both generators share one connection: a different card in one of them switches it for both. A generator you add starts
+with the source of the one you set up last.
 
 To keep the light/VJ card first for the computer's own broadcasts:
 
@@ -1299,7 +1475,7 @@ be in one network.
 1. Set up the network card as above: in the switch (or the network port) of the players, address *automatic*.
 2. On the players, StageLinQ must be allowed (it is the connection SoundSwitch and Resolume use; some Engine versions
    have it under the lighting settings).
-3. *Settings* › *Source* › *Network card*, *Network card (empty = auto)* empty or the name of the card. The line at the
+3. *Source* › *Network card*, *Network card (empty = auto)* empty or the name of the card. The line at the
    top shows "Network card Ethernet 2 · 2 Denon players" or the decks.
 
 What comes in:
@@ -1323,7 +1499,7 @@ What comes in:
 | *Listen only* | Only the list of devices (StageLinQ sends nothing without a connection). | Tempo and beats. |
 
 Not tried on a real Denon player yet (October 2026): the connection follows the open StageLinQ programs and is tested
-against a simulated SC6000. If something is missing or wrong, the messages of the DJ Watch program (*Devices*) help.
+against a simulated SC6000. If something is missing or wrong, the messages of the DJ Watch program (tab *Setup*) help.
 
 ### Mixer data
 
@@ -1333,13 +1509,13 @@ brightness of a layer, *VU* to a pulse.
 
 | Mixer | What comes | How |
 |---|---|---|
-| Pioneer DJM (900NXS2, A9, V10 ...) | Faders, trim, EQ (V10: four bands), Color FX knob, crossfader assign, crossfader, master, VU of each channel | Source *Network card* and *Mixer data (DJM)* on (in *Settings*) |
+| Pioneer DJM (900NXS2, A9, V10 ...) | Faders, trim, EQ (V10: four bands), Color FX knob, crossfader assign, crossfader, master, VU of each channel | Source *Network card* and *Mixer data (DJM)* on (*Prolink Bridge*: section *Mixer settings*, *Prolink Decks*: *Mixer and connection*) |
 | Pioneer DJM without *Mixer data* | *On air* of each channel | Any source |
 | Denon X1800 / X1850, Prime 4, Prime Go, SC Live | Channel faders, crossfader, which deck plays on which channel | Source *Network card*, nothing to switch on |
 
 With *Mixer data (DJM)* on, this computer also announces itself to the mixer as a *PRO DJ LINK Bridge* (the Pioneer
 program for lighting desks); only then does a DJM send its faders and meters. A DJM decides on the first announcement it
-sees and keeps to that. VibeVJ listens to the network for 3 seconds first, then announces. If the mixer still sends
+sees and keeps to that. VibeVJ waits until a mixer is on, listens to the network for 3 seconds, then announces. If the mixer still sends
 nothing, the line at the top of *Prolink Decks* says so: switch the mixer off and on while *Mixer data (DJM)* is on (in a
 break, not in the middle of a set). *Listen only* never sends anything, so it has no mixer data.
 
@@ -1348,11 +1524,12 @@ for their on-air ring. Denon mixers say themselves which deck is on which channe
 closed while another channel is open with no playing deck on it, the deck shows "Channel 3?" in *Prolink Decks* and the
 line at the top explains it. In the DJ Watch program you set the channel of each player in the tab *Mixer*.
 
-**Enhanced on air.** *Enhanced on air* (in *Settings*, off at the start) keeps *On air* at 1 while a deck that was on
+**Enhanced on air.** *Enhanced on air* (next to *Mixer data*, off at the start) keeps *On air* at 1 while a deck that was on
 air keeps playing, through a short fader dip or a sing-along with the fader down. *Hold* is how long (10 s at the start;
 0 = as long as the deck plays).
 
-Values a mixer does not send stay at 0 in the outputs (in the DJ Watch program: "—").
+Values a mixer does not send stay at 0 in the outputs (in the DJ Watch program: "—"). While the bass is out, the tab *Mixer*
+of the DJ Watch program shows *BASS OUT*.
 
 Not tried on a real mixer yet (November 2026): the mixer data is tested against a simulated DJM and a simulated Denon
 player.

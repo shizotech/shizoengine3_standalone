@@ -249,7 +249,7 @@ The *Links* view lists every link of the project, wherever its two ends are. Put
 - **Filter:** type words into the box at the top: a row stays when its places or control names contain all of them.
   Next to it pick one type, or *On screen* for the links whose two ends are on screen now.
 - No links yet: the view says so. In [show mode](#show-mode) the type and × buttons are locked.
-- An AI tool connected over the *MCP* tab of the sidebar gets the same list (`vibevj_list_links`).
+- An AI tool connected over the *MCP* tab (sidebar, *AI* tab) gets the same list (`vibevj_list_links`).
 
 ## Following links across views
 

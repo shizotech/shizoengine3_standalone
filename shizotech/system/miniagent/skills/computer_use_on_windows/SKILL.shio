@@ -4,6 +4,8 @@ import tempfile;
 //This is specifically for qwen models
 output_format = R"(
 Output the result(s) in the following JSON format and write nothing else:
+All coordinates are normalized to 0-1000 relative to the screenshot (0,0 is the
+top-left corner, 1000,1000 the bottom-right corner):
 ```json
 [
   {"bbox_2d": [x1, y1, x2, y2], "label": "type_of_component", "sub_label": "Reference_designator"},
@@ -12,12 +14,71 @@ Output the result(s) in the following JSON format and write nothing else:
 ```
 )";
 
+//The monitor whose screenshot the model last saw (win32.screenshot captures
+//the monitor under the cursor). The bitmap is monitor-local, while mouse
+//coordinates are virtual-screen coordinates, so a non-primary monitor's
+//origin has to be added back.
+screenshot_x = 0;
+screenshot_y = 0;
+screenshot_w = 0;
+screenshot_h = 0;
+
+//True when a box/point uses screenshot pixels instead of the normalized 0-1000
+//coordinates qwen returns. Being liberal here is harmless: all normalized
+//coordinates are <= 1000, so anything larger can only be a pixel value.
+is_pixel_coordinates(v) {
+	if(!v)
+		return false;
+	for(i = 0; i < v.size(); i++) {
+		if(v[i] > 1000 || v[i] < 0)
+			return true;
+	}
+	return false;
+}
+
 transform_bbox(img, bbox) {
+	if(is_pixel_coordinates(bbox))
+		return [bbox[0], bbox[1], bbox[2], bbox[3]];
 	x1 = bbox[0] / 1000.0 * img.width();
 	x2 = bbox[2] / 1000.0 * img.width();
 	y1 = bbox[1] / 1000.0 * img.height();
 	y2 = bbox[3] / 1000.0 * img.height();	
 	return [x1,y1,x2,y2];
+}
+
+//Remember the monitor captured by win32.screenshot() (the one under the
+//cursor at capture time), in physical screen pixels. With one monitor this is
+//just 0,0 and the monitor size; with several monitors it is the offset the
+//monitor-local screenshot coordinates have to be translated by.
+remember_screenshot_monitor() {
+	screenshot_x = 0;
+	screenshot_y = 0;
+	screenshot_w = 0;
+	screenshot_h = 0;
+
+	try {
+		mons = win32.monitors();
+		for(i = 0; i < mons.size(); i++) {
+			m = mons[i];
+			if(m.under_cursor) {
+				screenshot_x = m.x;
+				screenshot_y = m.y;
+				screenshot_w = m.width;
+				screenshot_h = m.height;
+				return;
+			}
+		}
+		if(mons.size() > 0) {
+			m = mons[0];
+			screenshot_x = m.x;
+			screenshot_y = m.y;
+			screenshot_w = m.width;
+			screenshot_h = m.height;
+		}
+	}
+	catch(e) {
+		std.print(e);
+	}
 }
 
 get_screenshot() {
@@ -29,17 +90,122 @@ get_screenshot() {
 
 take_screenshot() {
 	try {
-		std.print(get_screenshot());
-		win32.screenshot(get_screenshot());	
-		tmp = bitmap.load(get_screenshot());
-		//tmp.downsample();
+		path = get_screenshot();
+		shot = win32.screenshot(path);
+		if(!shot)
+			return;
+
+		//find the captured monitor before the cursor moves (default monitor is
+		//the one under the cursor)
+		remember_screenshot_monitor();
+
+		tmp = bitmap.load(path);
+		if(!tmp)
+			return;
+
 		cs = win32.cursor_pos();
-		tmp.draw_circle(cs.x, cs.y, 10, bitmap.rgb(255, 0, 0));
-		tmp.save(get_screenshot());
+		if(cs)
+			tmp.draw_circle(cs.x - screenshot_x, cs.y - screenshot_y, 10, bitmap.rgb(255, 0, 0));
+		tmp.save(path);
 	}
 	catch(e) {
 		std.print(e);
 	}
+}
+
+//Make sure the geometry belongs to the screenshot file on disk. A screenshot
+//that predates this module load (or lacks recorded geometry) falls back to the
+//bitmap size and the monitor under the cursor.
+ensure_screenshot_geometry() {
+	path = get_screenshot();
+
+	if(screenshot_w > 0 && screenshot_h > 0) {
+		bmp = bitmap.load(path);
+		if(bmp && bmp.width() == screenshot_w && bmp.height() == screenshot_h)
+			return true;
+		screenshot_x = 0;
+		screenshot_y = 0;
+		screenshot_w = 0;
+		screenshot_h = 0;
+	}
+
+	if(!fileio.exists(path))
+		take_screenshot();
+
+	if(screenshot_w > 0 && screenshot_h > 0)
+		return true;
+
+	bmp = bitmap.load(path);
+	if(!bmp)
+		return false;
+
+	screenshot_w = bmp.width();
+	screenshot_h = bmp.height();
+
+	try {
+		mons = win32.monitors();
+		for(i = 0; i < mons.size(); i++) {
+			m = mons[i];
+			if(m.under_cursor) {
+				screenshot_x = m.x;
+				screenshot_y = m.y;
+				break;
+			}
+		}
+	}
+	catch(e) {
+		std.print(e);
+	}
+
+	return true;
+}
+
+//Convert the coordinates of a tool call to physical screen coordinates. Qwen
+//returns normalized 0-1000 coordinates relative to the screenshot; a few
+//models return screenshot pixels instead, which are accepted too.
+coordinates_to_screen(coords, bbox_2d = None) {
+	if(screenshot_w <= 0 || screenshot_h <= 0)
+		ensure_screenshot_geometry();
+
+	pixels = is_pixel_coordinates(coords) || (bbox_2d && is_pixel_coordinates(bbox_2d));
+	x = pixels ? coords[0] : coords[0] / 1000.0 * screenshot_w;
+	y = pixels ? coords[1] : coords[1] / 1000.0 * screenshot_h;
+
+	if(x < 0)
+		x = 0;
+	if(y < 0)
+		y = 0;
+	if(x > screenshot_w - 1)
+		x = screenshot_w - 1;
+	if(y > screenshot_h - 1)
+		y = screenshot_h - 1;
+
+	return [screenshot_x + x, screenshot_y + y];
+}
+
+//Check that a point lies in a target bounding box even if the model mixed
+//normalized 0-1000 coordinates for one and screenshot pixels for the other.
+coordinates_inside_bbox(coords, bbox) {
+	if(!coords || !bbox || coords.size() < 2 || bbox.size() < 4)
+		return false;
+
+	bp = is_pixel_coordinates(bbox);
+	cp = is_pixel_coordinates(coords);
+
+	if(bp == cp)
+		return coords[0] >= bbox[0] && coords[0] <= bbox[2] && coords[1] >= bbox[1] && coords[1] <= bbox[3];
+
+	if(screenshot_w <= 0 || screenshot_h <= 0)
+		ensure_screenshot_geometry();
+
+	bx1 = bp ? bbox[0] : bbox[0] / 1000.0 * screenshot_w;
+	bx2 = bp ? bbox[2] : bbox[2] / 1000.0 * screenshot_w;
+	by1 = bp ? bbox[1] : bbox[1] / 1000.0 * screenshot_h;
+	by2 = bp ? bbox[3] : bbox[3] / 1000.0 * screenshot_h;
+	cx = cp ? coords[0] : coords[0] / 1000.0 * screenshot_w;
+	cy = cp ? coords[1] : coords[1] / 1000.0 * screenshot_h;
+
+	return cx >= bx1 && cx <= bx2 && cy >= by1 && cy <= by2;
 }
 
 remove_screenshot() {
@@ -70,13 +236,17 @@ debug_bbox(bbox) {
 
 move_mouse(agt, args) {
 	try {
-		bmp = bitmap.load(get_screenshot());
-		bbox = transform_bbox(bmp, [args.coordinates[0], args.coordinates[1], 0, 0]);			
-		win32.set_cursor_pos(bbox[0] /** 2*/, bbox[1] /** 2*/); // * 2 because image was downsampled
+		if(!ensure_screenshot_geometry())
+			return false;
+
+		p = coordinates_to_screen(args.coordinates, args.bbox_2d);
+		win32.set_cursor_pos(std.int(math.round(p[0])), std.int(math.round(p[1])));
 		std.sleep(200);
+		return true;
 	}
 	catch(e) {
 		std.print(e);
+		return false;
 	}
 }
 
@@ -105,27 +275,25 @@ add_tools(agt)
 		"mouse_hover",
 		"Hover over an UI element.\nUse this to inspect tooltips and autocompletes.",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box coordinates of the target UI element with the format [x1, y1, x2, y2].",
-			coordinates = "&array(int, 2, 2): Point coordinates for this action with the format [x, y].",
+			bbox_2d = "&array(int, 4, 4): Bounding box coordinates of the target UI element with the format [x1, y1, x2, y2] (normalized 0-1000 relative to the screenshot).",
+			coordinates = "&array(int, 2, 2): Point coordinates for this action with the format [x, y] (normalized 0-1000 relative to the screenshot).",
 		],
 		[](agt, args)
 		{		
-			std.print(args);
-			
-			if (args.coordinates[0] < args.bbox_2d[0] ||
-				args.coordinates[0] > args.bbox_2d[2] ||
-				args.coordinates[1] < args.bbox_2d[1] ||
-				args.coordinates[1] > args.bbox_2d[3]) {
+			if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
 				return [
 					ok = false,
 					error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
 				];
 			}
-			std.print("2");
+			
 			debug_bbox(args.bbox_2d);
-			std.print("3");
-			move_mouse(agt, args);
-			std.print("4");
+			if(!move_mouse(agt, args)) {
+				return [
+					ok = false,
+					error = "Could not move the mouse to the provided coordinates.",
+				];
+			}
 			return [
 				ok = true,
 				status = "Mouse moved.",
@@ -137,18 +305,14 @@ add_tools(agt)
 		"mouse_click",
 		"Perform a simple click event (button down & up)",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element.",
-			coordinates = "&array(int, 2, 2): Position the mouse before performing the action.",
+			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
+			coordinates = "&array(int, 2, 2): Position the mouse before performing the action (normalized 0-1000 relative to the screenshot).",
 			button = ["left", "right", "middle"],
 		],
 		[](agt, args)
 		{		
-			std.print(args);
 			if(args.bbox_2d && args.coordinates) {
-				if (args.coordinates[0] < args.bbox_2d[0] ||
-					args.coordinates[0] > args.bbox_2d[2] ||
-					args.coordinates[1] < args.bbox_2d[1] ||
-					args.coordinates[1] > args.bbox_2d[3]) {
+				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
 					return [
 						ok = false,
 						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
@@ -159,7 +323,12 @@ add_tools(agt)
 			debug_bbox(args.bbox_2d);
 			
 			if(args.coordinates) {
-				move_mouse(agt, args);
+				if(!move_mouse(agt, args)) {
+					return [
+						ok = false,
+						error = "Could not move the mouse to the provided coordinates.",
+					];
+				}
 			}
 		
 			win32.mouse_click(args.button, 1);
@@ -175,18 +344,13 @@ add_tools(agt)
 		"mouse_double_click",
 		"Perform a simple double-click event",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element.",
-			coordinates = "&array(int, 2, 2): Position the mouse before performing the action.",
+			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
+			coordinates = "&array(int, 2, 2): Position the mouse before performing the action (normalized 0-1000 relative to the screenshot).",
 		],
 		[](agt, args)
 		{		
-			std.print(args);
-			
 			if(args.bbox_2d && args.coordinates) {
-				if (args.coordinates[0] < args.bbox_2d[0] ||
-					args.coordinates[0] > args.bbox_2d[2] ||
-					args.coordinates[1] < args.bbox_2d[1] ||
-					args.coordinates[1] > args.bbox_2d[3]) {
+				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
 					return [
 						ok = false,
 						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
@@ -197,7 +361,12 @@ add_tools(agt)
 			debug_bbox(args.bbox_2d);
 		
 			if(args.coordinates) {
-				move_mouse(agt, args);
+				if(!move_mouse(agt, args)) {
+					return [
+						ok = false,
+						error = "Could not move the mouse to the provided coordinates.",
+					];
+				}
 			}
 		
 			win32.mouse_click("left", 1);
@@ -216,12 +385,12 @@ add_tools(agt)
 		"Perform a mouse drag action using coordinates 'from' and 'to'",
 		[
 			source = [
-				bbox_2d = "&array(int, 4, 4): Bounding box of the source UI element.",
-				coordinates = "&array(int, 2, 2): Point position for the start click.",
+				bbox_2d = "&array(int, 4, 4): Bounding box of the source UI element (normalized 0-1000 relative to the screenshot).",
+				coordinates = "&array(int, 2, 2): Point position for the start click (normalized 0-1000 relative to the screenshot).",
 			],
 			target = [
-				bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element.",
-				coordinates = "&array(int, 2, 2): Point position for the end click.",
+				bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
+				coordinates = "&array(int, 2, 2): Point position for the end click (normalized 0-1000 relative to the screenshot).",
 			],
 			button = ["left", "right", "middle"],
 		],
@@ -257,20 +426,14 @@ add_tools(agt)
 				];
 			}
 
-			if (args.source.coordinates[0] < args.source.bbox_2d[0] ||
-				args.source.coordinates[0] > args.source.bbox_2d[2] ||
-				args.source.coordinates[1] < args.source.bbox_2d[1] ||
-				args.source.coordinates[1] > args.source.bbox_2d[3]) {
+			if (!coordinates_inside_bbox(args.source.coordinates, args.source.bbox_2d)) {
 				return [
 					ok = false,
 					error = "The provided source.coordinates are not within source.bbox_2d.",
 				];
 			}
 
-			if (args.target.coordinates[0] < args.target.bbox_2d[0] ||
-				args.target.coordinates[0] > args.target.bbox_2d[2] ||
-				args.target.coordinates[1] < args.target.bbox_2d[1] ||
-				args.target.coordinates[1] > args.target.bbox_2d[3]) {
+			if (!coordinates_inside_bbox(args.target.coordinates, args.target.bbox_2d)) {
 				return [
 					ok = false,
 					error = "The provided target.coordinates are not within target.bbox_2d.",
@@ -281,12 +444,25 @@ add_tools(agt)
 			debug_bbox(args.target.bbox_2d);
 
 			args.coordinates = args.source.coordinates;
-			move_mouse(agt, args);
+			args.bbox_2d = args.source.bbox_2d;
+			if(!move_mouse(agt, args)) {
+				return [
+					ok = false,
+					error = "Could not move the mouse to source.coordinates.",
+				];
+			}
 			std.sleep(500);
 			win32.mouse_down(args.button);
 
 			args.coordinates = args.target.coordinates;
-			move_mouse(agt, args);
+			args.bbox_2d = args.target.bbox_2d;
+			if(!move_mouse(agt, args)) {
+				win32.mouse_up(args.button);
+				return [
+					ok = false,
+					error = "Could not move the mouse to target.coordinates.",
+				];
+			}
 			std.sleep(500);
 			win32.mouse_up(args.button);
 
@@ -301,8 +477,8 @@ add_tools(agt)
 		"type_text",
 		"Send a string as text input.",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element.",
-			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action.",
+			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
+			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action (normalized 0-1000 relative to the screenshot).",
 			text = "&string(): Text to perform.",
 			select_all = "&int(0,1): Send a ctrl+a before typing to erase previous values.",
 			enter = "&int(0,1): Send ENTER key after typing to submit.",
@@ -311,10 +487,7 @@ add_tools(agt)
 		[](agt, args)
 		{		
 			if(args.bbox_2d && args.coordinates) {
-				if (args.coordinates[0] < args.bbox_2d[0] ||
-					args.coordinates[0] > args.bbox_2d[2] ||
-					args.coordinates[1] < args.bbox_2d[1] ||
-					args.coordinates[1] > args.bbox_2d[3]) {
+				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
 					return [
 						ok = false,
 						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
@@ -322,21 +495,29 @@ add_tools(agt)
 				}
 			}
 			
-			std.print(args);
-			
 			if(args.coordinates) {
-				move_mouse(agt, args);
+				if(!move_mouse(agt, args)) {
+					return [
+						ok = false,
+						error = "Could not move the mouse to the provided coordinates.",
+					];
+				}
+				std.sleep(100);
+				win32.mouse_click("left", 1);
+				std.sleep(100);
 			}
 			
-			if(args.select_all)
+			if(args.select_all) {
 				win32.send_keys("ctrl+a");
 				std.sleep(250);
+			}
 		
 			win32.type_text(args.text, 25);
 			
-			if(args.enter)
+			if(args.enter) {
 				std.sleep(100);
 				win32.send_keys("enter");
+			}
 
 			return [
 				ok = true,
@@ -349,8 +530,8 @@ add_tools(agt)
 		"send_keys",
 		"Send a key combination using human-readable string syntax.",
 		[
-			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element.",
-			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action.",
+			bbox_2d = "&array(int, 4, 4): Bounding box of the target UI element (normalized 0-1000 relative to the screenshot).",
+			coordinates = "array(int, 2, 2): OPTIONAL Position the mouse and perform a left-click before performing the action (normalized 0-1000 relative to the screenshot).",
 			combo = "&string(): Combination like 'ctrl+s', 'ctrl+shift+t', 'alt+f4', 'win+e', 'a', 'enter', 'backspace', 'f5' etc.",
 			repeat = "int(): Repeat N times (optional).",
 			intention = "&string(): The intention of the current action in one sentence.",
@@ -358,10 +539,7 @@ add_tools(agt)
 		[](agt, args)
 		{	
 			if(args.bbox_2d && args.coordinates) {
-				if (args.coordinates[0] < args.bbox_2d[0] ||
-					args.coordinates[0] > args.bbox_2d[2] ||
-					args.coordinates[1] < args.bbox_2d[1] ||
-					args.coordinates[1] > args.bbox_2d[3]) {
+				if(!coordinates_inside_bbox(args.coordinates, args.bbox_2d)) {
 					return [
 						ok = false,
 						error = "The provided point coordinates are not within the bbox_2d of the target UI element.",
@@ -370,26 +548,37 @@ add_tools(agt)
 			}
 		
 			if(args.coordinates) {
-				move_mouse(agt, args);
+				if(!move_mouse(agt, args)) {
+					return [
+						ok = false,
+						error = "Could not move the mouse to the provided coordinates.",
+					];
+				}
+				std.sleep(100);
+				win32.mouse_click("left", 1);
+				std.sleep(100);
 			}
-			//move_mouse(agt, args);
 		
-			//Force focusing on the element
-			//win32.mouse_click("left", 1);
-		
-			args.repeat = math.max(args.repeat, 1);
+			repeat = 1;
+			if(args.repeat) {
+				repeat = std.int(args.repeat);
+				if(repeat < 1)
+					repeat = 1;
+			}
 			
 			success = false;
-			for(i = 0; i < args.repeat; i++) {
+			for(i = 0; i < repeat; i++) {
 				success = win32.send_keys(args.combo);
 			}
 			
-			agt.env.current_step.history.push_back([
-				type="action",
-				action="send_keys",
-				params = args,
-				status = "FINISHED",
-			]);	
+			if(!std.is_none(agt.env)) {
+				agt.env.current_step.history.push_back([
+					type="action",
+					action="send_keys",
+					params = args,
+					status = "FINISHED",
+				]);
+			}	
 			
 			return [
 				ok = success,

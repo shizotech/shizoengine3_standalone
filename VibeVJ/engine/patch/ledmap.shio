@@ -6,21 +6,38 @@
 //Layout (the LEDMapper's state, compatible with the one before #439, new keys get defaults):
 //  scenes   = [[id, name, enabled, master, groups = [...]]]
 //  group    = [id, name, enabled, device_mac, target, start_universe, start_channel (0-based), channel_gap, wrap_leds,
-//              max_brightness, transform_uv (4 corners 0..1), transform_angle, segments = [...],
+//              max_brightness, transform_uv (4 corners 0..1), transform_angle, angle_px (1: turned as seen on the
+//              picture; 0: a layout from before 2026-12-25, turned in 0..1, which shears it on a picture that is not
+//              square), segments = [...],
 //              place3d (#980: where it is on the stage, ledmap_place_default), color_source (LEDMAP_COLOR_SOURCES)]
-//  segment  = [id, name, start_pos, end_pos, control (curve handle), shape ("line" / "curve"), width (LEDs),
-//              height (rows), serpentine, reversed, rgb_type, is_rgbw, universe / channel (-1: after the one before),
+//  segment  = [id, name, start_pos, end_pos, control (curve handle), shape ("line" / "curve" / "ring" / "points"),
+//              width (LEDs), height (rows), row_span (from the first row to the last, in heights of the picture; 0: the
+//              rows are as far apart as the LEDs; -1: as before 2026-12-25, as long as the segment, in 0..1 of the
+//              picture), sides and turn (ring), serpentine, reversed, rgb_type, is_rgbw (0; 1: RGBW, 2: RGBWW, a warm and a
+//              cold white), white_mode (LEDMAP_WHITE_MODES), white_mix (of two
+//              whites: 0 warm .. 1 cold, -1: by the colour), white_swap (1: the white
+//              comes first, of two the cold one), strip (name of its strip type, "": none), strip_per_m (LEDs a metre),
+//              strip_group (LEDs that light together, as on 12 V strips: one pixel of the data), strip_len (metres),
+//              led_ma, led_volt (of one pixel with every channel on; 0: as set for the LEDMapper), universe / channel (-1:
+//              after the one before),
 //              custom_device_mac, target, path3d (#980: a 3D path on the stage, x, y, z, ...),
 //              points (#980: shape "points", one [x, y] per LED, measured by a camera scan: engine/patch/ledscan.shio)]
-//Positions are 0..1 of the picture (x right, y down).
+//A ring is the closed path in the box from start_pos to end_pos: sides 0 an ellipse, 4 the box itself, 3 and 5 to 12 a
+//polygon; turn: where it begins (degrees, clockwise from the top; for the box its corner). Its rows are rings inside.
+//Positions are 0..1 of the picture (x right, y down). aspect (width / height of the picture) goes to what measures
+//lengths or turns something: 0..1 is not the same distance along x and y.
 //- group.target / segment.target "fixture:<id>": a lamp of the patch; node, universe and address come from it (its first
-//  colour channel), so the LEDMapper follows when the lamp is re-addressed in the fixture setup.
+//  colour channel), so the LEDMapper follows when the lamp is re-addressed in the fixture setup. A target without its
+//  lamp (none picked yet, or removed from the setup) sends nothing: it does not fall back to the node of the group.
 //- channel_gap 0: each segment starts right after the one before; otherwise each starts channel_gap channels after the
 //  start of the one before.
 
 using eigen;
 
 def ledmap_place_default();
+def ledmap_hits(build, used);
+def ledmap_slot_ranges(slot);
+def ledmap_ring_point(seg, a, b, t);
 
 //Where the colours of a group come from (#980, color_source): the picture where its LEDs are drawn; the picture
 //projected onto its LEDs where they stand on the stage, from the front (x, z), from above (x, y) or from the side
@@ -29,6 +46,72 @@ LEDMAP_COLOR_SOURCES = ["picture", "front", "top", "side", "effect"];
 LEDMAP_COLOR_SOURCE_LABELS = ["Picture (as drawn)", "Projected from the front", "Projected from above", "Projected from the side", "3D effect"];
 
 LEDMAP_RGB_TYPES = ["Single channel", "RGB", "RBG", "GRB", "GBR", "BRG", "BGR"];
+
+//White channels: what the colour of the picture becomes on R, G, B and the white
+LEDMAP_WHITES = ["None (RGB)", "One (RGBW)", "Two (RGBWW)"];
+//Clean: the white part of a colour goes to the white LED and is taken out of the others (as before 2026-12-25). Bright:
+//the white LED comes on top. Only colours: the white LED stays dark. Only white: just the white LED, by brightness
+LEDMAP_WHITE_MODES = ["Clean", "Bright", "Only colours", "Only white"];
+
+//Strip types (the user's own ones are files in the folder strips of the LEDMapper asset). rgb: the usual order, a strip
+//can differ (Find the order); ma, volt: of one pixel with every channel on, from data sheets and shops: an estimate
+LEDMAP_STRIP_DENSITIES = [30, 60, 96, 144];
+LEDMAP_STRIPS = [
+	[name = "WS2812B", per_m = 60, group = 1, rgb = "GRB", white = 0, white_swap = 0, ma = 60, volt = 5, about = "5 V, RGB: the usual strip"],
+	[name = "SK6812 RGBW", per_m = 60, group = 1, rgb = "GRB", white = 1, white_swap = 0, ma = 80, volt = 5, about = "5 V, RGB and a white LED"],
+	[name = "WS2815", per_m = 60, group = 1, rgb = "GRB", white = 0, white_swap = 0, ma = 15, volt = 12, about = "12 V, RGB, long runs"],
+	[name = "WS2811 12 V", per_m = 60, group = 3, rgb = "RGB", white = 0, white_swap = 0, ma = 60, volt = 12, about = "12 V, RGB, three LEDs light together"],
+	[name = "WS2805 RGBWW", per_m = 60, group = 6, rgb = "RGB", white = 2, white_swap = 0, ma = 125, volt = 24, about = "24 V, RGB, warm and cold white, six LEDs light together"],
+];
+
+//Missing keys of a strip type (a file of the user) get defaults; None when it is none
+ledmap_strip_type(t) {
+	if(std.type(t) != "json" || !t.has("name") || !t.name)
+		return None;
+	for(k : [["per_m", 60], ["group", 1], ["white", 0], ["white_swap", 0], ["ma", 60], ["volt", 5]]) {
+		if(!t.has(k[0]) || std.is_none(t[k[0]]))
+			t[k[0]] = k[1];
+	}
+	t.per_m = math.max(1, t.per_m);
+	t.group = math.max(1, std.int(t.group));
+	if(!t.has("rgb") || !LEDMAP_RGB_TYPES.has_value(t.rgb))
+		t.rgb = "GRB";
+	return t;
+}
+
+//Pixels of the data of this many metres of the strip of a segment
+ledmap_strip_pixels(seg, metres) {
+	return math.max(1, std.int(math.round(metres * seg.strip_per_m / math.max(1, seg.strip_group))));
+}
+
+//Makes a segment one of a strip type (None: of no type): colours, white, power. Its LEDs stay, the length follows; a
+//length given (metres, > 0) sets the LEDs
+ledmap_set_strip(seg, type, metres = 0, per_m = 0) {
+	if(!type) {
+		seg.strip = "";
+		seg.led_ma = 0;
+		seg.led_volt = 0;
+		return seg;
+	}
+	seg.strip = type.name;
+	seg.strip_per_m = per_m > 0 ? per_m : type.per_m;
+	seg.strip_group = type.group;
+	for(i = 0; i < LEDMAP_RGB_TYPES.size(); i++) {
+		if(LEDMAP_RGB_TYPES[i] == type.rgb)
+			seg.rgb_type = i;
+	}
+	seg.is_rgbw = type.white;
+	seg.white_swap = type.white_swap;
+	seg.led_ma = type.ma;
+	seg.led_volt = type.volt;
+	if(metres > 0) {
+		seg.strip_len = metres;
+		seg.width = ledmap_strip_pixels(seg, metres);
+	}
+	else
+		seg.strip_len = seg.width * seg.strip_group / std.float(seg.strip_per_m);
+	return seg;
+}
 
 ledmap_default_transform() {
 	return [[x = 0, y = 0], [x = 1, y = 0], [x = 1, y = 1], [x = 0, y = 1]];
@@ -52,6 +135,13 @@ ledmap_normalize_segment(seg) {
 		seg.width = 1;
 	if(!seg.has("height") || std.is_none(seg.height))
 		seg.height = 1;
+	//The rows of a matrix from before keep their places
+	if(!seg.has("row_span") || std.is_none(seg.row_span))
+		seg.row_span = seg.height > 1 ? -1 : 0;
+	if(!seg.has("sides") || std.is_none(seg.sides))
+		seg.sides = 0;
+	if(!seg.has("turn") || std.is_none(seg.turn))
+		seg.turn = 0;
 	if(!seg.has("serpentine"))
 		seg.serpentine = 1;
 	if(!seg.has("reversed"))
@@ -60,6 +150,11 @@ ledmap_normalize_segment(seg) {
 		seg.rgb_type = 1;
 	if(!seg.has("is_rgbw") || std.is_none(seg.is_rgbw))
 		seg.is_rgbw = 0;
+	for(k : [["white_mode", 0], ["white_mix", 0.5], ["white_swap", 0], ["strip", ""], ["strip_per_m", 60], ["strip_group", 1],
+		["strip_len", 0], ["led_ma", 0], ["led_volt", 0]]) {
+		if(!seg.has(k[0]) || std.is_none(seg[k[0]]))
+			seg[k[0]] = k[1];
+	}
 	if(!seg.has("universe") || std.is_none(seg.universe))
 		seg.universe = -1;
 	if(!seg.has("channel") || std.is_none(seg.channel))
@@ -139,6 +234,9 @@ ledmap_normalize_group(group) {
 		group.transform_uv = ledmap_default_transform();
 	if(!group.has("transform_angle") || std.is_none(group.transform_angle))
 		group.transform_angle = 0;
+	//A turned group from before keeps the places its LEDs had; every other group turns as it looks on the picture
+	if(!group.has("angle_px") || std.is_none(group.angle_px))
+		group.angle_px = group.transform_angle == 0 ? 1 : 0;
 	if(!group.has("segments") || std.type(group.segments) != "json")
 		group.segments = [];
 	for(i = 0; i < group.segments.size(); i++)
@@ -244,6 +342,8 @@ ledmap_vec(p) {
 ledmap_path_steps(seg) {
 	if(seg.shape == "points")
 		return math.max(1, seg.points.size() - 1);
+	if(seg.shape == "ring")
+		return seg.sides ? seg.sides * 4 : 48;
 	return seg.shape == "curve" ? 16 : 1;
 }
 
@@ -261,6 +361,8 @@ ledmap_path_point(seg, t) {
 	}
 	a = ledmap_vec(seg.start_pos);
 	b = ledmap_vec(seg.end_pos);
+	if(seg.shape == "ring")
+		return ledmap_ring_point(seg, a, b, t);
 	if(seg.shape == "curve") {
 		c = ledmap_vec(seg.control);
 		u = 1.0 - t;
@@ -269,25 +371,60 @@ ledmap_path_point(seg, t) {
 	return a * (1.0 - t) + b * t;
 }
 
-//Points of the path at even distances: n points, the first at the start, the last at the end (one LED: the middle)
+//Point of a ring at t (0..1 is once around, clockwise)
+ledmap_ring_point(seg, a, b, t) {
+	t = math.mod(t, 1.0);
+	c = (a + b) * 0.5;
+	h = (b - a) * 0.5;
+	turn = math.mod(seg.turn / 360.0 + 1.0, 1.0);
+	sides = std.int(seg.sides);
+	if(!sides) {
+		w = (t + turn) * 2.0 * math.PI;
+		return c + vec2f(h.x * math.sin(w), 0.0 - h.y * math.cos(w));
+	}
+	if(sides == 4) {
+		//the box itself: from its top left corner, or the one turn is nearest to
+		e = math.mod(t + math.round(turn * 4.0) / 4.0, 1.0) * 4.0;
+		k = math.min(3, std.int(math.floor(e)));
+		f = e - k;
+		xs = [-1.0, 1.0, 1.0, -1.0, -1.0];
+		ys = [-1.0, -1.0, 1.0, 1.0, -1.0];
+		return c + vec2f(h.x * (xs[k] * (1.0 - f) + xs[k + 1] * f), h.y * (ys[k] * (1.0 - f) + ys[k + 1] * f));
+	}
+	e = t * sides;
+	k = math.floor(e);
+	f = e - k;
+	w0 = (k / sides + turn) * 2.0 * math.PI;
+	w1 = ((k + 1.0) / sides + turn) * 2.0 * math.PI;
+	return c + vec2f(h.x * (math.sin(w0) * (1.0 - f) + math.sin(w1) * f), 0.0 - h.y * (math.cos(w0) * (1.0 - f) + math.cos(w1) * f));
+}
+
+//Length of a step d on the picture (in heights of the picture)
+ledmap_length(d, aspect = 1.0) {
+	return math.sqrt(d.x * d.x * aspect * aspect + d.y * d.y);
+}
+
+//Points of the path at even distances: n points, the first at the start, the last at the end (one LED: the middle); on
+//a ring the last one is a step before the first
 //Returns [[p = vec2f, n = normal vec2f (length 1)], ...]
-ledmap_path_even(seg, n) {
+ledmap_path_even(seg, n, aspect = 1.0) {
 	list = [];
 	if(n <= 0)
 		return list;
-	steps = seg.shape == "curve" ? 64 : 1;
+	ring = seg.shape == "ring";
+	steps = ring ? (seg.sides ? seg.sides * 8 : 96) : (seg.shape == "curve" ? 64 : 1);
 	pts = [];
 	lens = [0.0];
 	for(i = 0; i <= steps; i++)
-		pts.push_back(ledmap_path_point(seg, i / std.float(steps)));
+		pts.push_back(ledmap_path_point(seg, ring && i == steps ? 0.0 : i / std.float(steps)));
 	total = 0.0;
 	for(i = 1; i <= steps; i++) {
-		total += (pts[i] - pts[i - 1]).length();
+		total += ledmap_length(pts[i] - pts[i - 1], aspect);
 		lens.push_back(total);
 	}
 	k = 1;
 	for(i = 0; i < n; i++) {
-		d = n == 1 ? total * 0.5 : total * i / std.float(n - 1);
+		d = ring ? total * i / std.float(n) : (n == 1 ? total * 0.5 : total * i / std.float(n - 1));
 		for(k < steps && lens[k] < d)
 			k++;
 		seg_len = lens[k] - lens[k - 1];
@@ -302,6 +439,38 @@ ledmap_path_even(seg, n) {
 	return list;
 }
 
+//Length of the path of a segment on the picture (in heights of the picture)
+ledmap_path_length(seg, aspect = 1.0) {
+	steps = ledmap_path_steps(seg);
+	total = 0.0;
+	prev = ledmap_path_point(seg, 0.0);
+	for(i = 1; i <= steps; i++) {
+		cur = ledmap_path_point(seg, seg.shape == "ring" && i == steps ? 0.0 : i / std.float(steps));
+		total += ledmap_length(cur - prev, aspect);
+		prev = cur;
+	}
+	return total;
+}
+
+//From the first row of a segment to its last (in heights of the picture)
+ledmap_row_span(seg, aspect = 1.0) {
+	if(seg.height < 2)
+		return 0.0;
+	if(seg.row_span > 0)
+		return seg.row_span;
+	gaps = seg.shape == "ring" ? seg.width : math.max(1, seg.width - 1);
+	return ledmap_path_length(seg, aspect) / gaps * (seg.height - 1);
+}
+
+//A step of length d (in heights of the picture) square to the path, to its right (down for a line to the right), in
+//0..1. n: the normal of ledmap_path_even()
+ledmap_side_step(n, d, aspect = 1.0) {
+	//along the path in pixels: (0 - n.y) * aspect, n.x
+	v = vec2f(0.0 - n.x, 0.0 - n.y * aspect);
+	len = v.length();
+	return len > 0.0 ? vec2f(v.x * d / len / aspect, v.y * d / len) : vec2f(0.0, 0.0);
+}
+
 //Length of the straight line from start to end (the rows of a matrix span as far as the segment is long)
 ledmap_chord(seg) {
 	return (ledmap_vec(seg.end_pos) - ledmap_vec(seg.start_pos)).length();
@@ -309,7 +478,7 @@ ledmap_chord(seg) {
 
 //The LED positions of a segment in its own coordinates (0..1 of the picture, before the transform of its group), in
 //the order the data runs: rows (height) side by side, every second row back (serpentine), reversed if reversed
-ledmap_segment_leds(seg) {
+ledmap_segment_leds(seg, aspect = 1.0) {
 	if(seg.shape == "points" && seg.points.size()) {
 		leds = [];
 		n = seg.points.size();
@@ -319,15 +488,18 @@ ledmap_segment_leds(seg) {
 	}
 	w = math.max(1, std.int(seg.width));
 	h = math.max(1, std.int(seg.height));
-	path = ledmap_path_even(seg, w);
+	path = ledmap_path_even(seg, w, aspect);
 	leds = [];
-	span = ledmap_chord(seg);
+	before = seg.row_span < 0; //rows as they were laid before row_span
+	ring = seg.shape == "ring";
+	span = before ? ledmap_chord(seg) : ledmap_row_span(seg, aspect);
 	for(j = 0; j < h; j++) {
-		off = h == 1 ? 0.0 : (j / std.float(h - 1) - 0.5) * span;
+		//(the rows of a ring go inwards, the others to both sides of the path)
+		off = h == 1 ? 0.0 : (j / std.float(h - 1) - (ring ? 0.0 : 0.5)) * span;
 		back = seg.serpentine && j % 2 == 1;
 		for(i = 0; i < w; i++) {
 			e = path[back ? w - 1 - i : i];
-			leds.push_back(e.p + e.n * off);
+			leds.push_back(h == 1 ? e.p : e.p + (before ? e.n * off : ledmap_side_step(e.n, off, aspect)));
 		}
 	}
 	if(seg.reversed) {
@@ -339,20 +511,66 @@ ledmap_segment_leds(seg) {
 	return leds;
 }
 
+//A step d turned by the angle of a group (degrees, clockwise on the picture)
+ledmap_turn(group, d, degrees, aspect = 1.0) {
+	k = group.angle_px ? aspect : 1.0;
+	a = degrees * math.PI / 180.0;
+	x = d.x * k;
+	return vec2f((x * math.cos(a) - d.y * math.sin(a)) / k, x * math.sin(a) + d.y * math.cos(a));
+}
+
 //Into the transform rectangle of the group, turned by its angle around the middle of the rectangle
-ledmap_transform(group, p) {
+ledmap_transform(group, p, aspect = 1.0) {
 	u_min = group.transform_uv[0].x;
 	v_min = group.transform_uv[0].y;
 	u_max = group.transform_uv[2].x;
 	v_max = group.transform_uv[2].y;
-	a = group.transform_angle * math.PI / 180.0;
-	cx = (u_min + u_max) * 0.5;
-	cy = (v_min + v_max) * 0.5;
-	u = u_min + p.x * (u_max - u_min);
-	v = v_min + p.y * (v_max - v_min);
-	dx = u - cx;
-	dy = v - cy;
-	return vec2f(cx + dx * math.cos(a) - dy * math.sin(a), cy + dx * math.sin(a) + dy * math.cos(a));
+	c = vec2f((u_min + u_max) * 0.5, (v_min + v_max) * 0.5);
+	q = vec2f(u_min + p.x * (u_max - u_min), v_min + p.y * (v_max - v_min));
+	return c + ledmap_turn(group, q - c, group.transform_angle, aspect);
+}
+
+//From the picture back into the coordinates of the segments of a group (the inverse of ledmap_transform)
+ledmap_untransform(group, p, aspect = 1.0) {
+	u_min = group.transform_uv[0].x;
+	v_min = group.transform_uv[0].y;
+	w = group.transform_uv[2].x - u_min;
+	h = group.transform_uv[2].y - v_min;
+	c = vec2f(u_min + w * 0.5, v_min + h * 0.5);
+	q = c + ledmap_turn(group, vec2f(p.x, p.y) - c, 0.0 - group.transform_angle, aspect);
+	return vec2f(w != 0.0 ? (q.x - u_min) / w : 0.0, h != 0.0 ? (q.y - v_min) / h : 0.0);
+}
+
+//The box of the segments of a group in its own coordinates, [x0, y0, x1, y1]; None without segments
+ledmap_group_box(group, aspect = 1.0) {
+	b = None;
+	for(seg : group.segments) {
+		for(p : ledmap_segment_leds(seg, aspect)) {
+			if(!b)
+				b = [x0 = p.x, y0 = p.y, x1 = p.x, y1 = p.y];
+			b.x0 = math.min(b.x0, p.x);
+			b.y0 = math.min(b.y0, p.y);
+			b.x1 = math.max(b.x1, p.x);
+			b.y1 = math.max(b.y1, p.y);
+		}
+	}
+	return b;
+}
+
+//The transform of a group so that its point a comes to pa on the picture while its point o stays where it is (a corner
+//of its box dragged, the opposite one held). A side of the box without a length keeps its scale
+ledmap_scale_to(group, a, o, pa, aspect = 1.0) {
+	po = ledmap_transform(group, o, aspect);
+	w = group.transform_uv[2].x - group.transform_uv[0].x;
+	h = group.transform_uv[2].y - group.transform_uv[0].y;
+	d = ledmap_turn(group, pa - po, 0.0 - group.transform_angle, aspect);
+	if(math.abs(a.x - o.x) > 0.0001 && math.abs(d.x) > 0.0001)
+		w = d.x / (a.x - o.x);
+	if(math.abs(a.y - o.y) > 0.0001 && math.abs(d.y) > 0.0001)
+		h = d.y / (a.y - o.y);
+	c = po - ledmap_turn(group, vec2f((o.x - 0.5) * w, (o.y - 0.5) * h), group.transform_angle, aspect);
+	return [[x = c.x - w * 0.5, y = c.y - h * 0.5], [x = c.x + w * 0.5, y = c.y - h * 0.5],
+		[x = c.x + w * 0.5, y = c.y + h * 0.5], [x = c.x - w * 0.5, y = c.y + h * 0.5]];
 }
 
 //Distance from point p to the segment a-b
@@ -371,7 +589,7 @@ ledmap_point_line_distance(a, b, p) {
 ledmap_led_channels(seg) {
 	if(seg.rgb_type == 0)
 		return 1;
-	return seg.is_rgbw ? 4 : 3;
+	return 3 + math.clamp(std.int(seg.is_rgbw), 0, 2);
 }
 
 //Channels of a universe that are used for pixels: with wrap, whole pixels only (512 / 3 -> 170 pixels, 510 channels)
@@ -445,17 +663,21 @@ ledmap_fixture_address(patch, target) {
 
 //Everything the LEDMapper needs for a frame, from the layout:
 //  coords = 4 floats per LED (x, y, rgb_type, slot) for the LED shader, in the order of the pixel buffer
-//  runs   = what goes to which node: [node, universe, channel, rgb_type, out, offset (LED), count, wrap, slot]
+//  runs   = what goes to which node: [node, universe, channel, rgb_type, out, offset (LED), count, wrap, slot, at (its
+//           first byte in the stream of the LEDMapper: count * out bytes, each run begins at a multiple of 4)]
+//  bytes  = length of that stream
 //  slots  = one per segment that is sent: [scene, group, segment (indices), id, offset, count, start, last (addresses),
 //           node, gain, leds (positions after the transform, for drawing), out (channels per LED), wrap, lamp (id of the
 //           lamp of the patch the segment or its group is on, "")]
 //  total  = LEDs
 //patch: engine.patch for lamp targets (None in tests without lamps)
-ledmap_build(scenes, patch) {
+//aspect: width / height of the picture
+ledmap_build(scenes, patch, aspect = 1.0) {
 	coords = [];
 	runs = [];
 	slots = [];
 	led_offset = 0;
+	bytes = 0;
 	for(si = 0; si < scenes.size(); si++) {
 		scene = scenes[si];
 		if(!scene.enabled)
@@ -473,6 +695,8 @@ ledmap_build(scenes, patch) {
 				u = lamp.universe;
 				c = lamp.channel;
 			}
+			else if(group.target)
+				node = ""; //no lamp picked, or it is gone: nothing is sent (its node got the LEDs instead)
 			for(k = 0; k < group.segments.size(); k++) {
 				seg = group.segments[k];
 				out = ledmap_led_channels(seg);
@@ -483,6 +707,8 @@ ledmap_build(scenes, patch) {
 					u = seg_lamp.universe;
 					c = seg_lamp.channel;
 				}
+				else if(seg.target)
+					seg_node = "";
 				else {
 					if(seg.universe >= 0)
 						u = seg.universe;
@@ -490,12 +716,12 @@ ledmap_build(scenes, patch) {
 						c = seg.channel;
 				}
 				start = ledmap_normalize_address(u, c, out, group.wrap_leds);
-				leds = ledmap_segment_leds(seg);
+				leds = ledmap_segment_leds(seg, aspect);
 				n = leds.size();
 				slot = slots.size();
 				placed = [];
 				for(i = 0; i < n; i++) {
-					p = ledmap_transform(group, leds[i]);
+					p = ledmap_transform(group, leds[i], aspect);
 					placed.push_back(p);
 					coords.push_back(p.x);
 					coords.push_back(p.y);
@@ -503,7 +729,8 @@ ledmap_build(scenes, patch) {
 					coords.push_back(slot);
 				}
 				runs.push_back([node = seg_node, universe = start.universe, channel = start.channel, rgb_type = seg.rgb_type,
-					out = out, offset = led_offset, count = n, wrap = group.wrap_leds, slot = slot]);
+					out = out, offset = led_offset, count = n, wrap = group.wrap_leds, slot = slot, at = bytes]);
+				bytes += std.int((n * out + 3) / 4) * 4;
 				meant_for = "";
 				if(seg_lamp)
 					meant_for = seg_lamp.fixture.id;
@@ -516,7 +743,8 @@ ledmap_build(scenes, patch) {
 				led_offset += n;
 				next = None;
 				if(group.channel_gap > 0)
-					next = [universe = start.universe, channel = start.channel + group.channel_gap];
+					//(counted in channels, not in the whole pixels of a universe: 512 is the same channel of the next one)
+					next = ledmap_advance(start.universe, start.channel, group.channel_gap, 1, false);
 				else
 					next = ledmap_advance(start.universe, start.channel, n, out, group.wrap_leds);
 				u = next.universe;
@@ -524,7 +752,49 @@ ledmap_build(scenes, patch) {
 			}
 		}
 	}
-	return [coords = coords, runs = runs, slots = slots, total = led_offset];
+	return [coords = coords, runs = runs, slots = slots, total = led_offset, bytes = bytes];
+}
+
+//Where a group finds room on a node: the first address from (universe, channel) on, at the start of a universe or right
+//after something else, where its segments run into nothing. used: the ranges taken on that node ([universe, first, last]
+//with 1-based channels, as ledmap_dmx_ranges() gives them). Returns [universe, channel (0-based)]
+ledmap_free_address(group, patch, used, universe = 0) {
+	starts = [[at = universe * 512, universe = universe, channel = 0]];
+	for(r : used) {
+		if(r.universe < universe)
+			continue;
+		//after the range, and the start of the next universe (a strip that does not fit into the rest of this one)
+		e = r.universe * 512 + r.last;
+		starts.push_back([at = e, universe = std.int(e / 512), channel = e % 512]);
+		starts.push_back([at = (r.universe + 1) * 512, universe = r.universe + 1, channel = 0]);
+	}
+	starts.sort_by("at");
+	probe = group.copy();
+	probe.enabled = 1;
+	probe.target = "";
+	probe.device_mac = "probe";
+	for(s : starts) {
+		probe.start_universe = s.universe;
+		probe.start_channel = s.channel;
+		if(!ledmap_hits(ledmap_build([ledmap_normalize_scene([groups = [probe]])], patch), used))
+			return [universe = s.universe, channel = s.channel];
+	}
+	return [universe = starts[-1].universe, channel = starts[-1].channel];
+}
+
+//True when a build writes one of the ranges of used (on whichever node)
+ledmap_hits(build, used) {
+	for(slot : build.slots) {
+		if(slot.node != "probe")
+			continue; //a segment on a lamp or with a node of its own
+		for(a : ledmap_slot_ranges(slot)) {
+			for(b : used) {
+				if(a.universe == b.universe && a.first <= b.last && b.first <= a.last)
+					return true;
+			}
+		}
+	}
+	return false;
 }
 
 //Two segments that send to the same channels of the same node: [[slot a, slot b], ...]
@@ -626,4 +896,40 @@ ledmap_preset_kind_of_path(path) {
 			return LEDMAP_PRESET_KINDS[i];
 	}
 	return "";
+}
+
+//The stream the nodes are fed from, four bytes a pixel of the shader that makes it: 4 floats per pixel, [first LED of the
+//run, byte of the pixel in the run, channels per LED, LEDs of the run]. cells: pixels of the texture (the rest is empty)
+ledmap_stream_map(build, cells) {
+	list = [];
+	for(run : build.runs) {
+		n = std.int((run.count * run.out + 3) / 4);
+		for(i = 0; i < n; i++) {
+			list.push_back(run.offset);
+			list.push_back(i * 4);
+			list.push_back(run.out);
+			list.push_back(run.count);
+		}
+	}
+	for(i = std.int(list.size() / 4); i < cells; i++) {
+		for(k = 0; k < 4; k++)
+			list.push_back(0.0);
+	}
+	return list;
+}
+
+//The pieces a run is written to its node in: [[universe, channel, byte (of the run), bytes], ...]. One, but for whole
+//pixels of four channels (RGBW): the node would take their white out of the colours a second time, so they are written
+//as plain bytes, and the pixel that does not fit starts the next universe here
+ledmap_run_pieces(run) {
+	bytes = run.count * run.out;
+	if(run.out != 4 || !run.wrap)
+		return [[universe = run.universe, channel = run.channel, from = 0, bytes = bytes]];
+	first = math.min(bytes, std.int((512 - run.channel) / 4) * 4);
+	list = [];
+	if(first > 0)
+		list.push_back([universe = run.universe, channel = run.channel, from = 0, bytes = first]);
+	if(bytes > first)
+		list.push_back([universe = run.universe + 1, channel = 0, from = first, bytes = bytes - first]);
+	return list;
 }

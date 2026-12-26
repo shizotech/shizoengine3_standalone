@@ -94,7 +94,7 @@ through system memory.
 | Platform | State | Path |
 |---|---|---|
 | Windows | done, tested on NVIDIA (full path) and Intel (Direct3D half) | D3D11VA surface -> `ID3D11VideoProcessor` -> BGRA texture -> `WGL_NV_DX_interop` |
-| Linux | open | VAAPI surface -> DRM PRIME -> `EGL_EXT_image_dma_buf_import` (needs an EGL context, GLFW currently uses GLX) |
+| Linux | open | VAAPI surface -> DRM PRIME -> `EGL_EXT_image_dma_buf_import` (EGL is the default since #469; `SHZ_GL_EGL=0` selects the native context, GLX on X11; Wayland has EGL only) |
 | macOS | open | VideoToolbox `CVPixelBuffer` -> IOSurface -> `CGLTexImageIOSurface2D` (pairs with the Syphon work in #264) |
 
 Where there is no zero-copy path, or it does not work on a machine, the GPU

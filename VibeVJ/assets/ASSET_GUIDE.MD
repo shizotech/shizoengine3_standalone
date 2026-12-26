@@ -110,11 +110,32 @@ or renamed, the project finds it again by that id (`engine/generators/asset_reso
   `cd _shizoengine3 && shz ../_testing/asset_ids.shio --stamp` makes the missing ones.
 - Single files (`.png`, `.txt`, videos, FFGL plugins) have no `asset.json`: they are found again by size and content.
 
+### Two asset forms (#202)
+
+A generator asset is either a **class asset** (the current form) or a **legacy asset** (the old form, kept for
+built-in and community assets). For a script asset, both live under `src/__init__.shio`; the `asset` loader decides
+which one. Shaders (`shader_loader.shio`) and native assets (`native_loader.shio`) are old-style loader modules wrapped
+in `LegacyModule`; Python (`.py`), FFGL, `.png`, `.txt` and video assets likewise use their own loaders and the legacy
+module contract.
+
+- **Class asset:** `#include "engine/contracts/generator_module"`, derive from `GeneratorModule` (plus the
+  mixins `VideoIO`, `Transitionable`, `ItemStack`, `TimelineClip` where needed), implement `build(generator, node)`
+  (required/abstract), optionally `save_state`, `load_state`, `save_view`, `load_view`, `active`, `on_free`,
+  `hooks`, `update`, `update_pre`, `update_post`, `dispatch`, and export `create(generator, node)` returning
+  an instance. The engine checks the contract by method names when the asset loads, then calls `build` and the
+  hooks named by `hooks()`. For a class asset optional hooks have defaults, so nothing is "called if it exists"; legacy loaders still use `has()` for `entry` and `update`.
+- **Legacy asset:** top-level functions `entry(generator, area)` (optional: the loader calls it if present; without it the legacy module still loads with no controls), optional `update`,
+  `update_pre`, `update_post`, `dispatcher(generator, cmd, value)`, `save_state`, `load_state`, `save_view`,
+  `load_view`, `on_free`. The engine wraps it in `LegacyModule`; `entry` and the update hooks are run by the
+  extension loader. See `engine/contracts/README.md`.
+
 ### Source file structure
 
-A generator's `src/__init__.shio` is the entry point. The engine calls a fixed set of **lifecycle functions** defined at the top level of this file. Only `entry` is mandatory; the rest are optional hooks that the engine invokes when present.
+A generator's `src/__init__.shio` is the entry point. For a **class asset** the required entry is
+`create(generator, node)` and the required method is `build(generator, node)`. The sections below describe
+the **legacy** top-level functions, which keep working through `LegacyModule`.
 
-#### entry — MANDATORY
+#### entry — optional (legacy assets)
 
 ```
 entry(generator, area) {
@@ -124,9 +145,9 @@ entry(generator, area) {
 }
 ```
 
-`entry(generator, area)` — MANDATORY. Present in every generator (Math, Network, Audio, Utility). It takes the `generator` handle and `area` (a nanogui parent widget) and builds all UI controls, and sets up any shaders or IPC handles the generator needs.
+`entry(generator, area)` — the entry that builds a legacy asset's controls; it is optional. It takes the `generator` handle and `area` (a nanogui parent widget) and builds all UI controls, and sets up any shaders or IPC handles the generator needs. The asset loader calls it if present; a legacy module without it is still wrapped but builds no controls. A class asset implements `build(generator, node)` instead and exports `create(generator, node)`.
 
-#### update — OPTIONAL
+#### update — OPTIONAL (legacy assets)
 
 ```
 update(generator, tl_pos, pos_delta) {
@@ -136,9 +157,9 @@ update(generator, tl_pos, pos_delta) {
 }
 ```
 
-`update(generator, tl_pos, pos_delta)` — OPTIONAL. Computes the generator's output each frame from the timeline position `tl_pos` and frame delta `pos_delta`. Used by the Math generators (SineGenerator, TriangleWave) to drive their output control.
+`update(generator, tl_pos, pos_delta)` — OPTIONAL for a legacy asset. Computes the generator's output each frame from the timeline position `tl_pos` and frame delta `pos_delta`. Used by the Math generators (SineGenerator, TriangleWave) to drive their output control. A class asset implements `update(tl_pos, delta)` (methods take no `generator`) and returns it from `hooks()` so the engine calls it.
 
-#### dispatcher — OPTIONAL
+#### dispatcher — OPTIONAL (legacy assets)
 
 ```
 dispatcher(generator, cmd, value) {
@@ -147,7 +168,7 @@ dispatcher(generator, cmd, value) {
 }
 ```
 
-`dispatcher(generator, cmd, value)` — OPTIONAL. Called by the engine to react to commands. Used by the Network generators (artnet_receiver, artnet_sender, spout_receiver) and the AudioInputAnalysis generator.
+`dispatcher(generator, cmd, value)` — OPTIONAL for a legacy asset. Called by the engine to react to commands. Used by the Network generators (artnet_receiver, artnet_sender, spout_receiver) and the AudioInputAnalysis generator. A class asset instead implements `dispatch(cmd, value)` (usually the default from `GeneratorModule`) and the methods of the mixins `VideoIO` / `Transitionable` / `ItemStack` / `TimelineClip`; the engine sends the same commands to them. `clip_length` is not in `GENERATOR_COMMANDS`, so a class asset's default `dispatch` ignores it; implement `dispatch` to answer it.
 
 **Clips on the timeline (#680).** Any generator can be dropped onto a lane of the timeline. It is then active only while
 the playhead is inside the clip (`"active"` true / false as from its power button) and gets three commands:
@@ -175,7 +196,7 @@ dispatcher(generator, cmd, value) {
 Shaders get the uniforms `CLIP_POS` and `CLIP_TIME` instead (`Shaders/SHADER_GUIDE.MD`); a video starts at its In point
 when its clip starts.
 
-#### save_state / load_state — OPTIONAL
+#### save_state / load_state — OPTIONAL (legacy assets)
 
 ```
 save_state() {
@@ -189,7 +210,7 @@ load_state(state) {
 }
 ```
 
-`save_state()` returns a JSON object capturing the generator's serializable state (artnet_receiver ~line 144; also spout_receiver, textbox, ColorSelector). `load_state(state)` restores it (artnet_receiver ~line 158). Both are OPTIONAL.
+`save_state()` returns a JSON object capturing the generator's serializable state (artnet_receiver ~line 144; also spout_receiver, textbox, ColorSelector). `load_state(state)` restores it (artnet_receiver ~line 158). Both are OPTIONAL for a legacy asset. A class asset implements the same methods (`save_state()`, `load_state(state)`, plus `save_view()` / `load_view(view)`), and the engine calls them through `GeneratorModule`.
 
 #### Undo steps of your own editor
 
@@ -199,7 +220,7 @@ points, a list) makes its edits steps with `generator.engine.env.edit_step(name,
 one extends it (a drag). Nothing is recorded while a step is undone or a project loads. The functions can run after
 the generator was deleted: catch the errors there. Example: `record()` in `assets/Mapping/MaskDraw.asset` (#586).
 
-#### update_pre / update_post — OPTIONAL
+#### update_pre / update_post — OPTIONAL (legacy assets)
 
 ```
 generator.pre_callback([captured_vars](generator, tl_pos, pos_delta) {
@@ -208,10 +229,11 @@ generator.pre_callback([captured_vars](generator, tl_pos, pos_delta) {
 });
 ```
 
-`update_pre` / `update_post` — OPTIONAL. Per-frame hooks that run before/after the engine's main update. They can also be wired directly through the `generator` handle:
+`update_pre` / `update_post` — OPTIONAL for a legacy asset. Per-frame hooks that run before/after the engine's main update. They can also be wired directly through the `generator` handle:
 
 - `generator.pre_callback([...captures](generator, tl_pos, pos_delta){ ... })` — runs before the frame (see AudioInputAnalysis `__init__.shio`, line 261).
-- `generator.post_callback([...captures](generator, tl_pos, pos_delta){ ... })` — runs after the frame.
+- `generator.post_callback([...captures](generator){ ... })` — runs after the frame; unlike `pre_callback`, it receives only `generator`.
+- A class asset implements `update_pre(tl_pos, delta)` / `update_post()` and names them in `hooks()`; the engine schedules them without reading the callbacks.
 
 ## Input/Output Handling
 

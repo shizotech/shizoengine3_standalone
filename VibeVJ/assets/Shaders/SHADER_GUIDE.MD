@@ -24,6 +24,22 @@ Resolution rules and the measurements: [`../../AGENTS.MD`](../../AGENTS.MD), sec
 
 ---
 
+## The shader asset as a generator module (#202)
+
+The loader is `engine/generators/extensions/glsl/__init__.shio`; it exports `load_extension(generator)` and
+loads `shader_loader.shio` into `generator.module`. The module the loader loads is `shader_loader.shio`, and it
+is old-style: the loader runs its `entry(generator, node, load_path)` and the engine wraps `generator.module` in
+`LegacyModule`. Optional old functions that `shader_loader.shio` implements are `dispatcher(generator, cmd, value)`,
+`save_state()` and `load_state(state)`; `save_view()` / `load_view(view)` / `on_free()` are optional in the legacy
+contract but this loader defines none.
+
+The `glsl` loader has no `create` path. If you want a class asset around a shader, it must be a `src/__init__.shio` asset loaded by the `asset` loader, and it must build/load the shader itself through `shader_loader.shio`; a `.glsl` directory is always handled by the `glsl` loader and `entry`. In that class asset, derive from `GeneratorModule` (and
+`VideoIO` / `Transitionable` when it has inputs, outputs, clips or previews), implement `build(generator, node)`,
+and export `create(generator, node)`. The engine checks the contract by method names at load time and runs the
+hooks named by `hooks()`. See `engine/contracts/README.md` and `assets/ASSET_GUIDE.MD`, *Two asset forms*.
+
+---
+
 ## 1. Directory Structure
 
 Shaders are organized as directories with the `.glsl` extension.

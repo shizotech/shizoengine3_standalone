@@ -1,0 +1,795 @@
+using eigen;
+
+#include "engine/team/team_projects"
+
+//The projects of the team app (L300) in the Assets tab: their devices, 3D models, pictures and videos, to put on the stage,
+//under the LEDs or into a view. A switch at the top of the tab goes from the assets of VibeVJ to them; it is only there when the
+//address of the app is set (the one of "Announce", Devices > Network > Web remote > Pairing and controls).
+//
+//- List: the projects that have something to load, with their picture; Search. A click opens one.
+//- Project: its files as tiles. 3D models get a preview rendered here (a view3d out of sight), pictures and videos the small
+//  picture of the app. A click selects a file; the buttons at the bottom put a model on the stage or show its edges there
+//  (LEDs along edges, engine/menus/stage/stage_editor.shio); every tile can be dragged onto a view, a picture or a video
+//  once it is loaded.
+//- Device: a model with its LEDs and animations, saved from the Stage menu (engine/menus/stage/device_save.shio). It is put
+//  on the stage as a whole, its files go into the assets (engine/stage/stage_device_app.shio).
+//- What is used is copied into the assets (engine/team/team_projects.shio has the addresses, the cache and the copies).
+//
+//Two threads do the work, so that no frame waits: `quick` for lists and small pictures, `files` for the files and the
+//previews. They only write into the members here and set `dirty` / `foot_dirty`; the widgets change in tick(), at the end
+//of a frame (not in a draw callback: a slow one goes on while the next frames are drawn, 2026-12-25).
+
+TEAM_MENU_SWITCH_H = 40;
+TEAM_MENU_TILE_W = 128;             //at least this wide: as many columns as fit
+TEAM_MENU_GAP = 8;
+TEAM_MENU_DRAG_PX = 8.0;            //pulled this far a tile is dragged
+TEAM_MENU_TEXT_H = 42;              //name and second line under the picture
+TEAM_MENU_ROW = 28;
+TEAM_MENU_PREVIEW = vec2f(192, 128);  //the view the previews are rendered with, captured at twice its size
+TEAM_MENU_PREVIEW_MAX = 60000000;   //bytes: bigger models are loaded and drawn only when they are used
+TEAM_MENU_FRESH_MS = 60000;         //the list is asked again when the tab comes back after this long
+TEAM_MENU_COLOR = vec4f(33 / 255.0, 33 / 255.0, 36 / 255.0, 1.0);
+TEAM_MENU_HOT = vec4f(46 / 255.0, 46 / 255.0, 50 / 255.0, 1.0);
+TEAM_MENU_SELECTED = vec4f(72 / 255.0, 60 / 255.0, 128 / 255.0, 1.0);
+TEAM_MENU_TEXT_2 = vec4f(155 / 255.0, 155 / 255.0, 160 / 255.0, 1.0);
+TEAM_MENU_DANGER = vec4f(239 / 255.0, 106 / 255.0, 90 / 255.0, 1.0);
+TEAM_MENU_ICONS = [device = 0xf0eb, model = 0xf1b2, image = 0xf03e, video = 0xf008];   //Font Awesome lightbulb, cube, image, film
+
+//A name that fits into width pixels at that font size (labels do not cut their text)
+team_menu_fit(text, width, size) {
+	most = std.int(width / (size * 0.5));
+	chars = [];
+	for(c : std.string(text))
+		chars.push_back(c);
+	if(chars.size() <= most)
+		return text;
+	out = "";
+	for(i = 0; i < most - 1; i++)
+		out += chars[i];
+	return out.strip() + "…";
+}
+
+class team_projects_menu
+{
+	engine = None;
+	assets = None;          //assetbrowser: open_menu_asset, filebrowser
+	tab = None;
+	browse = None;          //the assets of VibeVJ (assetbrowser puts its list in here)
+	panel = None;
+	switch_row = None;
+	chooser = None;
+	on = false;             //the panel is in front
+
+	back_btn = None;
+	title = None;
+	search = None;
+	find_text = "";
+	reload_btn = None;
+	scroll = None;
+	box = None;             //what is built again: the tiles
+	foot = None;
+	foot_name = None;
+	foot_note = None;
+	use_btn = None;
+	edges_btn = None;
+	preview_view = None;    //out of sight, renders the previews
+
+	address = "";
+	projects = None;        //the list of the app, None until it came
+	project = None;         //the open project (an entry of projects), None: the list
+	files = None;           //its files, None until they came
+	access = true;
+	selected = "";          //version of the selected file (team_projects_version)
+	taken = None;           //configs/team_projects.json
+	error = "";
+	note = "";              //about the selected file: loading, what a button did
+	note_bad = false;
+	loaded_at = 0;
+	loading = 0;            //lists on their way
+	serial = 0;             //goes up with every list asked for: an answer of an older one is dropped
+	pictures = std.json();  //key of a picture -> its file, "" when there is none (or not yet)
+	tiles = [];
+	dirty = true;           //build the tiles again
+	foot_dirty = false;     //only the buttons at the bottom
+	last_look = 0;
+	clicked = 0;            //when the selected tile was clicked
+	built_w = 0;
+
+	quick = [];             //jobs, the next one first
+	files_queue = [];
+	shot = None;            //the model preview_view shows next
+	after = None;           //[version, action]: what to do when the file is there
+	quick_thread = None;
+	files_thread = None;
+	placing = false;        //a device is being put on the stage (place_thread)
+	place_thread = None;
+
+	__init__(engine, assets, tab) {
+		this.engine = engine;
+		this.assets = assets;
+		this.tab = tab;
+		browse = tab.widget().anchor(0);
+		switch_row = tab.widget().anchor_left(0).anchor_right(0).anchor_top(0).fixed_height(TEAM_MENU_SWITCH_H).visible(false);
+		chooser = switch_row.combobox().items(["VibeVJ", TEAM_PROJECTS_NAME]).segmented(true, false).anchor_left(6).anchor_right(6).anchor_top(6)
+			.fixed_height(TEAM_MENU_ROW)
+			.tooltip("VibeVJ: your [[asset|assets]]. " + TEAM_PROJECTS_NAME + ": devices, 3D models, pictures and videos from the projects of the " + TEAM_PROJECTS_NAME + " app\n[[wiki:Assets#files-from-the-l300-app]]");
+		chooser.on_change([this](index, text) { this.show(index == 1); });
+		build();
+	}
+
+	build() {
+		panel = tab.widget().anchor(0).anchor_top(TEAM_MENU_SWITCH_H).visible(false);
+		back_btn = panel.button("").icon(nanogui.icon("arrow_left")).transparent(true).anchor_left(4).anchor_top(0).fixed_size(vec2f(TEAM_MENU_ROW, TEAM_MENU_ROW))
+			.tooltip("Back to all projects").visible(false);
+		back_btn.on_click([this]() { this.open_project(None); });
+		title = panel.label("").font_size(17).anchor_left(38).anchor_right(40).anchor_top(0).fixed_height(TEAM_MENU_ROW).visible(false);
+		search = panel.textbox("").placeholder("Find a project").anchor_left(6).anchor_right(40).anchor_top(0).fixed_height(TEAM_MENU_ROW);
+		//(value() has the text only after Enter)
+		search.on_edit([this](text) {
+			this.find_text = text;
+			this.dirty = true;
+		});
+		reload_btn = panel.button("").icon(nanogui.icon("sync")).transparent(true).anchor_right(6).anchor_top(0).fixed_size(vec2f(TEAM_MENU_ROW, TEAM_MENU_ROW))
+			.tooltip("Ask the app again");
+		reload_btn.on_click([this]() { this.reload(); });
+
+		scroll = panel.vscroll().anchor_left(0).anchor_right(0).anchor_top(36).anchor_bottom(0);
+		foot = panel.widget().anchor_left(6).anchor_right(6).anchor_bottom(6).fixed_height(100).visible(false);
+		foot_name = foot.label("").font_size(14).anchor_left(2).anchor_right(2).anchor_top(0).fixed_height(18);
+		foot_note = foot.label("").font_size(12).wrap(true).text_color(TEAM_MENU_TEXT_2).anchor_left(2).anchor_right(2).anchor_top(18).fixed_height(16);
+		use_btn = foot.button("Put on stage").anchor_left(0).anchor_right(0).anchor_top(36).fixed_height(TEAM_MENU_ROW);
+		use_btn.on_click([this]() { this.use("use"); });
+		edges_btn = foot.button("LEDs along the edges").anchor_left(0).anchor_right(0).anchor_top(68).fixed_height(TEAM_MENU_ROW)
+			.tooltip("Puts the model on the [[stage]] and shows its edges there: a click on an edge lays a strip of LEDs along it, into an open LEDMapper\n[[wiki:Stage#leds-along-edges]]");
+		edges_btn.on_click([this]() { this.use("edges"); });
+
+		//(outside of the panel, not hidden: a hidden widget has no size to capture)
+		preview_view = panel.view3d().position(vec2f(-2 * TEAM_MENU_PREVIEW.x, 0)).fixed_size(TEAM_MENU_PREVIEW).background(TEAM_MENU_COLOR);
+		preview_view.distance_range(0.001, 100000.0);
+		preview_view.on_prepare([this]() { this.prepare_shot(); });
+	}
+
+	// =========================================================================
+	// The switch
+	// =========================================================================
+
+	//The address of the app, "" without one
+	current_address() {
+		remote = engine.env.web_remote;
+		url = remote ? std.string(remote.config.announce_url ?? "").strip() : "";
+		if(url == "" || web_remote_announce_problem(url) != "")
+			return "";
+		return url.removesuffix("/");
+	}
+
+	show(v) {
+		on = v;
+		chooser.selected(v ? 1 : 0);
+		browse.visible(!v);
+		panel.visible(v);
+		if(v && std.millis_steady() - loaded_at > TEAM_MENU_FRESH_MS)
+			reload();
+	}
+
+	//Every frame (on_frame_finished in __init__.shio)
+	tick() {
+		now_address = current_address();
+		if(now_address != address) {
+			address = now_address;
+			has = address != "";
+			switch_row.visible(has);
+			browse.anchor_top(has ? TEAM_MENU_SWITCH_H : 0);
+			projects = None;
+			project = None;
+			files = None;
+			selected = "";
+			loaded_at = 0;
+			error = "";
+			show(has && on);
+			dirty = true;
+		}
+		if(address == "")
+			return;
+		if(!on)
+			return;
+		if(dirty || panel.width() != built_w) {
+			dirty = false;
+			built_w = panel.width();
+			build_tiles();
+			refresh_foot();
+		}
+		else if(foot_dirty)
+			refresh_foot();
+		//The pictures of the tiles in sight: a project with hundreds of models loads what is looked at
+		else if(std.millis_steady() - last_look > 150) {
+			last_look = std.millis_steady();
+			top = scroll.absolute_position().y;
+			bottom = top + scroll.height();
+			for(t : tiles) {
+				ty = t.card.absolute_position().y;
+				if(ty < bottom && ty + t.pic_h > top)
+					show_picture(t);
+			}
+		}
+		if(after && after.ready) {
+			job = after;
+			after = None;
+			finish(job);
+		}
+	}
+
+	// =========================================================================
+	// Asking the app (threads)
+	// =========================================================================
+
+	reload() {
+		loaded_at = std.millis_steady();
+		serial++;
+		loading++;
+		error = "";
+		dirty = true;
+		ask([kind = "list", serial = serial]);
+		if(project)
+			ask([kind = "project", serial = serial, id = project.id]);
+	}
+
+	open_project(p) {
+		project = p;
+		files = None;
+		access = true;
+		selected = "";
+		note = "";
+		error = "";
+		//(previews of the project before that did not start)
+		rest = [];
+		for(job : files_queue) {
+			if(job.wanted)
+				rest.push_back(job);
+		}
+		files_queue = rest;
+		quick = [];
+		back_btn.visible(p ? true : false);
+		title.visible(p ? true : false);
+		search.visible(p ? false : true);
+		if(p) {
+			title.caption(team_menu_fit(p.name, panel.width() - 80, 17));
+			serial++;
+			ask([kind = "project", serial = serial, id = p.id]);
+		}
+		dirty = true;
+	}
+
+	ask(job, first = false) {
+		job.address = address;
+		if(first)
+			quick.insert(0, job);
+		else
+			quick.push_back(job);
+		if(!quick_thread) {
+			quick_thread = std.thread([this]() { this.work(false); });
+			quick_thread.run();
+		}
+	}
+
+	ask_file(job, first = false) {
+		job.address = address;
+		job.all = files;
+		if(first)
+			files_queue.insert(0, job);
+		else
+			files_queue.push_back(job);
+		if(!files_thread) {
+			files_thread = std.thread([this]() { this.work(true); });
+			files_thread.run();
+		}
+	}
+
+	//A thread: the jobs of its queue, one after the other
+	work(big) {
+		for(1) {
+			job = None;
+			if(big && files_queue.size()) {
+				job = files_queue[0];
+				files_queue.erase(0);
+			}
+			else if(!big && quick.size()) {
+				job = quick[0];
+				quick.erase(0);
+			}
+			if(!job) {
+				std.sleep(50);
+				continue;
+			}
+			try {
+				if(big)
+					do_file(job);
+				else
+					do_quick(job);
+			}
+			catch(e) {
+				std.warn("Team projects: " + e);
+			}
+		}
+	}
+
+	do_quick(job) {
+		if(job.kind == "picture") {
+			path = team_projects_cache_root() + "/pictures/" + job.name + ".img";
+			if(!fileio.is_file(path) && team_projects_download(job.address, job.path, path, TEAM_PROJECTS_TIMEOUT_MS) != "")
+				path = "";
+			pictures[job.name] = path;
+			return;
+		}
+		r = team_projects_get(job.address, job.kind == "project" ? "/" + job.id : "");
+		if(job.kind == "list")
+			loading--;
+		if(job.serial != serial || job.address != address)
+			return;
+		if(!r.ok)
+			error = r.error;
+		else if(job.kind == "list")
+			projects = r.data.projects;
+		else if(project && project.id == job.id) {
+			taken = team_projects_config();
+			access = r.data.access ? true : false;
+			files = r.data.files;
+		}
+		dirty = true;
+	}
+
+	//Loads a file; a model gets its preview. wanted: a click waits for it
+	do_file(job) {
+		file = job.file;
+		version = team_projects_version(file);
+		r = team_projects_fetch(job.address, job.project_id, file, job.all);
+		if(r.error != "" && (job.wanted || version == selected))
+			say(r.error, true);
+		if(job.wanted) {
+			if(r.error == "" && after && after.version == version) {
+				after.path = r.path;
+				after.ready = true;
+			}
+			else if(after && after.version == version)
+				after = None;
+		}
+		if(file.kind != "model" || r.error != "" || pictures.has(version))
+			return;
+		out = fileio.file_dir(r.path) + "/preview.png";
+		if(!fileio.is_file(out) && file.size <= TEAM_MENU_PREVIEW_MAX && stage_model_format(r.path) != "step") {
+			m = stage_model_read(r.path);
+			if(m.ok) {
+				shot = [model = m, built = false];
+				try {
+					preview_view.capture(out, 2.0);
+				}
+				catch(e) {
+					std.warn("Team projects: no preview of " + file.name + ": " + e);
+				}
+				shot = None;
+			}
+		}
+		pictures[version] = fileio.is_file(out) ? out : "";
+	}
+
+	//The model of `shot` into preview_view, seen from the front, a little from the side and above
+	prepare_shot() {
+		if(!shot || shot.built)
+			return;
+		shot.built = true;
+		m = shot.model;
+		preview_view.clear();
+		for(p : m.parts) {
+			mesh = p.t.size() ? nanogui.mesh3d().triangles(p.v, p.t) : nanogui.mesh3d().triangles(p.v);
+			c = p.color;
+			preview_view.add(mesh, [mode = "solid", pick = false, color = c ? vec4f(c[0], c[1], c[2], 1.0) : vec4f(0.62, 0.62, 0.64, 1.0)]);
+		}
+		b = m.bounds;
+		dx = b.max.x - b.min.x;
+		dy = b.max.y - b.min.y;
+		dz = b.max.z - b.min.z;
+		size = math.max(0.001, math.sqrt(dx * dx + dy * dy + dz * dz));
+		//(a flat model lying on the floor is looked at from above)
+		preview_view.camera([target = [x = (b.min.x + b.max.x) / 2.0, y = (b.min.y + b.max.y) / 2.0, z = (b.min.z + b.max.z) / 2.0],
+			yaw = 0.6, pitch = dz < 0.35 * math.max(dx, dy) ? 0.95 : 0.5, fov = 35.0, distance = size * 1.3]);
+	}
+
+	// =========================================================================
+	// The tiles
+	// =========================================================================
+
+	//The projects with something to load, as the search says
+	shown_projects() {
+		out = [];
+		find = std.string(find_text).strip().lowercase();
+		for(p : projects) {
+			c = p.counts;
+			if((c.device ?? 0) + c.model + c.image + c.video == 0)
+				continue;
+			if(find == "" || p.name.lowercase().contains(find))
+				out.push_back(p);
+		}
+		return out;
+	}
+
+	count_text(c) {
+		parts = [];
+		if(c.device ?? 0)
+			parts.push_back(c.device == 1 ? "1 device" : c.device + " devices");
+		if(c.model)
+			parts.push_back(c.model == 1 ? "1 model" : c.model + " models");
+		if(c.image)
+			parts.push_back(c.image == 1 ? "1 picture" : c.image + " pictures");
+		if(c.video)
+			parts.push_back(c.video == 1 ? "1 video" : c.video + " videos");
+		return parts.size() > 1 ? parts[0] + " · " + parts[1] : parts[0];
+	}
+
+	build_tiles() {
+		old = box;
+		tiles = [];
+		width = built_w - 14; //the scroll bar
+		//(shown when it is complete)
+		box = scroll.content().widget().position(vec2f(0, 0)).fixed_width(width).visible(false);
+		if(old)
+			std.free(old);
+		y = 0;
+		if(error != "")
+			y = message(error, y, width, TEAM_MENU_DANGER);
+		if(!project) {
+			if(!projects) {
+				if(error == "")
+					y = message("Asking the app…", y, width, TEAM_MENU_TEXT_2);
+			}
+			else {
+				list = shown_projects();
+				if(!list.size())
+					y = message(find_text != "" ? "No project with that name." : "None of your projects has devices, 3D models, pictures or videos in its folder yet.", y, width, TEAM_MENU_TEXT_2);
+				y = grid(list, true, y, width);
+			}
+		}
+		else if(!files) {
+			if(error == "")
+				y = message("Asking the app…", y, width, TEAM_MENU_TEXT_2);
+		}
+		else if(!access)
+			y = message("You may not open the folder of this project.", y, width, TEAM_MENU_TEXT_2);
+		else {
+			for(kind, caption : [device = "Devices", model = "3D models", image = "Pictures", video = "Videos"]) {
+				list = [];
+				for(f : files) {
+					if(f.kind == kind)
+						list.push_back(f);
+				}
+				if(!list.size())
+					continue;
+				box.label(caption).font_size(13).text_color(TEAM_MENU_TEXT_2).position(vec2f(8, y)).fixed_height(20);
+				y = grid(list, false, y + 24, width) + 8;
+			}
+			if(y == 0)
+				message("No devices, 3D models, pictures or videos in the folder of this project.", y, width, TEAM_MENU_TEXT_2);
+		}
+		box.fixed_height(y + 4).visible(true);
+		scroll.refresh_layout();
+	}
+
+	//"180 LEDs · 3 animations"
+	device_text(file) {
+		d = file.device ?? None;
+		if(!d)
+			return team_projects_size_text(file.size);
+		text = d.leds ? d.leds + " LEDs" : "";
+		n = d.animations.size();
+		if(n)
+			text += (text != "" ? " · " : "") + n + (n == 1 ? " animation" : " animations");
+		return text != "" ? text : "3D model";
+	}
+
+	message(text, y, width, color) {
+		lines = std.int(std.len(text) * 6.6 / (width - 20)) + 1;
+		box.label(text).font_size(14).wrap(true).text_color(color).position(vec2f(10, y + 4)).fixed_width(width - 20).fixed_height(lines * 20);
+		return y + lines * 20 + 16;
+	}
+
+	grid(list, is_project, y, width) {
+		cols = math.max(1, std.int((width - TEAM_MENU_GAP) / (TEAM_MENU_TILE_W + TEAM_MENU_GAP)));
+		w = std.int((width - TEAM_MENU_GAP * (cols + 1)) / cols);
+		pic_h = std.int(w * 0.66);
+		h = pic_h + TEAM_MENU_TEXT_H;
+		for(i = 0; i < list.size(); i++) {
+			x = TEAM_MENU_GAP + (i % cols) * (w + TEAM_MENU_GAP);
+			add_tile(list[i], is_project, vec2f(x, y + std.int(i / cols) * (h + TEAM_MENU_GAP)), vec2f(w, h), pic_h);
+		}
+		return y + std.int((list.size() + cols - 1) / cols) * (h + TEAM_MENU_GAP);
+	}
+
+	add_tile(entry, is_project, pos, size, pic_h) {
+		card = box.widget_solid().background_color(TEAM_MENU_COLOR).position(pos).fixed_size(size);
+		t = [card = card, name = "", pic_w = size.x, pic_h = pic_h, image = None, entry = entry, is_project = is_project];
+		icon = "";
+		second = "";
+		tip = ""; //(no [[link]] in it: such a tooltip takes the mouse, and it lies over the next tile)
+		if(is_project) {
+			t.name = entry.picture ? "p" + entry.id + "_" + team_projects_safe_name(std.string(entry.picture).replace("\"", "")) : "";
+			icon = (entry.counts.device ?? 0) ? "device" : entry.counts.model ? "model" : (entry.counts.image ? "image" : "video");
+			second = count_text(entry.counts);
+			tip = entry.name + "\n" + second;
+		}
+		else {
+			t.name = team_projects_version(entry);
+			icon = entry.kind;
+			state = team_projects_state(taken, project.name, entry);
+			second = fileio.file_ext(entry.name).uppercase() + " · " + (state == "older" ? "newer version" : team_projects_size_text(entry.size));
+			tip = (entry.dir ? entry.dir + "/" : "") + entry.name + "\n" + team_projects_size_text(entry.size)
+				+ (state == "same" ? " · in your assets" : (state == "older" ? " · in your assets, the app has a newer version" : ""))
+				+ (entry.kind == "model" ? "\nDouble-click: put it on the stage. Or drag it there." : "\nDrag it onto a view.");
+		}
+		if(!is_project && entry.kind == "device") {
+			second = device_text(entry);
+			tip = entry.name + "\n" + second;
+			for(a : (entry.device ?? None) ? entry.device.animations : [])
+				tip += "\n" + a;
+			tip += "\nDouble-click: put it on the stage with its LEDs and animations.";
+		}
+		t.icon = card.button("").icon(TEAM_MENU_ICONS[icon]).transparent(true).enabled(false).position(vec2f(size.x / 2 - 20, pic_h / 2 - 20)).fixed_size(vec2f(40, 40));
+		card.label(team_menu_fit(is_project ? entry.name : fileio.pure_name(entry.name), size.x - 14, 14)).font_size(14).position(vec2f(8, pic_h + 4)).fixed_height(18);
+		card.label(team_menu_fit(second, size.x - 14, 12)).font_size(12).text_color(TEAM_MENU_TEXT_2).position(vec2f(8, pic_h + 22)).fixed_height(16);
+		//(the picture goes in between: the catcher stays on top of it)
+		t.holder = card.widget().position(vec2f(0, 0)).fixed_size(vec2f(size.x, pic_h));
+		catcher = card.button("").transparent(true).anchor(0).tooltip(tip);
+		catcher.on_click([this, entry, is_project]() {
+			if(is_project)
+				this.open_project(entry);
+			else
+				this.select(entry);
+		});
+		if(!is_project && entry.kind != "device") {
+			//(a click whose mouse slipped a little is no drag)
+			t.pull = 0.0;
+			t.pull_at = 0;
+			catcher.on_mouse_drag([this, t, entry, catcher](pos, rel, buttons, mods) { //buttons: 1 left, 2 right
+				now = std.millis_steady();
+				if(now - t.pull_at > 500)
+					t.pull = 0.0;
+				t.pull_at = now;
+				before = t.pull;
+				t.pull += math.sqrt(rel.x * rel.x + rel.y * rel.y);
+				if(buttons == 1 && before < TEAM_MENU_DRAG_PX && t.pull >= TEAM_MENU_DRAG_PX)
+					this.drag(entry, catcher);
+				return true;
+			});
+		}
+		catcher.on_mouse_enter([this, t](pos, enter) {
+			this.color(t, enter);
+		});
+		tiles.push_back(t);
+		color(t, false);
+	}
+
+	color(t, hot) {
+		mine = !t.is_project && t.name == selected;
+		t.card.background_color(mine ? TEAM_MENU_SELECTED : (hot ? TEAM_MENU_HOT : TEAM_MENU_COLOR));
+	}
+
+	//The picture of a tile when it is there; else it is asked for (once)
+	show_picture(t) {
+		if(t.image || t.name == "")
+			return;
+		if(!pictures.has(t.name)) {
+			e = t.entry;
+			if(t.is_project)
+				request_picture(t.name, "/" + e.id + "/bild");
+			else if(e.kind != "model")
+				request_picture(t.name, "/" + project.id + "/bild/" + e.id);
+			else if(e.size <= TEAM_MENU_PREVIEW_MAX && !t.asked) {
+				t.asked = true;
+				ask_file([file = e, project_id = project.id, wanted = false]);
+			}
+			return;
+		}
+		path = pictures[t.name];
+		if(!path)
+			return;
+		t.image = t.holder.image(path).position(vec2f(0, 0)).fixed_size(vec2f(t.pic_w, t.pic_h));
+		t.icon.visible(false);
+	}
+
+	request_picture(name, path) {
+		pictures[name] = "";
+		ask([kind = "picture", name = name, path = path]);
+	}
+
+	// =========================================================================
+	// Using a file
+	// =========================================================================
+
+	selected_file() {
+		for(f : files ?? []) {
+			if(team_projects_version(f) == selected)
+				return f;
+		}
+		return None;
+	}
+
+	say(text, bad = false) {
+		note = text;
+		note_bad = bad;
+		foot_dirty = true;
+	}
+
+	select(file) {
+		version = team_projects_version(file);
+		again = version == selected;
+		selected = version;
+		note = "";
+		for(t : tiles)
+			color(t, false);
+		//a second click within a moment: a double click
+		if(again && (file.kind == "model" || file.kind == "device") && std.millis_steady() - clicked < 400) {
+			clicked = 0;
+			use("use");
+			return;
+		}
+		clicked = std.millis_steady();
+		refresh_foot();
+	}
+
+	refresh_foot() {
+		foot_dirty = false;
+		file = selected_file();
+		foot.visible(file ? true : false);
+		if(!file) {
+			scroll.anchor_bottom(0);
+			panel.refresh_layout();
+			return;
+		}
+		state = team_projects_state(taken, project.name, file);
+		model = file.kind == "model";
+		stage = model || file.kind == "device"; //what goes on the stage
+		foot_name.caption(team_menu_fit(file.name, panel.width() - 24, 14));
+		text = note;
+		if(text == "")
+			text = state == "older" ? "The app has a newer version than your assets." : (stage ? (model ? "" : device_text(file)) : (state == "" ? "Load it, then drag it onto a view." : "Drag it onto a view."));
+		lines = text == "" ? 0 : std.int(std.len(text) * 6.4 / (panel.width() - 24)) + 1;
+		foot_note.caption(text).text_color(note_bad && note != "" ? TEAM_MENU_DANGER : TEAM_MENU_TEXT_2).fixed_height(lines * 16);
+		y = 22 + lines * 17;
+		use_btn.caption(stage ? "Put on stage" : (state == "older" ? "Load the new version" : "Load")).visible(stage || state != "same").anchor_top(y);
+		use_btn.tooltip(model ? "Copies the model into assets/Stage/" + TEAM_PROJECTS_NAME + " and puts it in the middle of the [[stage]]\n[[wiki:Stage]]"
+			: stage ? "Puts the device on the [[stage]], its LEDs and animations into a view tab. Again: one more of it, with the same picture\n[[wiki:Stage#save-a-device]]"
+			: "Copies the file into your [[asset|assets]], folder " + TEAM_PROJECTS_NAME);
+		if(stage || state != "same")
+			y += TEAM_MENU_ROW + 4;
+		edges_btn.visible(model).anchor_top(y);
+		if(model)
+			y += TEAM_MENU_ROW + 4;
+		foot.fixed_height(y);
+		scroll.anchor_bottom(y + 10);
+		panel.refresh_layout();
+	}
+
+	//action: "use" (a model onto the stage, another file into the assets), "edges"
+	use(action) {
+		file = selected_file();
+		if(!file || nanogui.show_mode())
+			return;
+		after = [version = selected, action = action, file = file, project = project, ready = false, path = ""];
+		say("Loading " + team_projects_size_text(file.size) + "…");
+		ask_file([file = file, project_id = project.id, wanted = true], true);
+	}
+
+	//The file is in the cache: into the assets, and what the button said
+	finish(job) {
+		if(job.file.kind == "device") {
+			finish_device(job);
+			return;
+		}
+		r = team_projects_take(job.path, job.project.name, job.file);
+		if(r.error != "") {
+			say(r.error, true);
+			return;
+		}
+		taken = team_projects_config();
+		dirty = true; //("newer version" goes)
+		if(assets.filebrowser)
+			assets.filebrowser.refresh();
+		if(job.file.kind != "model") {
+			say("In your assets. Drag it onto a view.");
+			return;
+		}
+		say("On the stage.");
+		menu = assets;
+		me = this;
+		edges = job.action == "edges";
+		path = r.path;
+		//Not inside a draw callback: it opens a view tab
+		engine.env.after_frame = [me, menu, path, edges]() {
+			try {
+				menu.open_menu_asset("engine/menus/stage/stage.menu");
+				add = std.global("stage_add_file").get();
+				if(std.is_function(add))
+					add(path, edges);
+			}
+			catch(e) {
+				std.warn("Team projects: " + e);
+				me.say("The stage did not open.", true);
+			}
+		};
+	}
+
+	//A device: unpacked into the assets, then on the stage, its LEDs and animations in a view tab. In a thread: a view
+	//waits for frames while it loads its clips, at the end of a frame they never came (2026-12-25)
+	finish_device(job) {
+		if(placing) {
+			say("Wait a moment: the one before is still being put on the stage.");
+			return;
+		}
+		placing = true;
+		say("Putting it on the stage…");
+		place_thread = std.thread([this, job]() {
+			try {
+				this.place_device(job);
+			}
+			catch(e) {
+				std.warn("Team projects: " + e);
+				this.say("The device could not be put on the stage: " + e, true);
+			}
+			this.placing = false;
+		});
+		place_thread.run();
+	}
+
+	//(thread)
+	place_device(job) {
+		r = stage_device_read(job.path);
+		error = r.error != "" ? r.error : stage_device_unpack(r.device, job.path, r.names, TEAM_PROJECTS_NAME + "/" + team_projects_safe_name(job.project.name));
+		if(error != "") {
+			say(error, true);
+			return;
+		}
+		dev = r.device;
+		res = stage_device_restore(engine, dev, stage_device_beside(engine, dev), 0.0);
+		res.object.device.project = std.string(job.project.id);
+		text = "On the stage.";
+		if(dev.leds.size())
+			text += " Its LEDs are in the view tab “" + dev.name + "”.";
+		for(n : res.notes)
+			text += " " + n;
+		say(text);
+		if(assets.filebrowser)
+			assets.filebrowser.refresh();
+		menu = assets;
+		id = res.object.id;
+		//Not inside a draw callback: it opens a view tab
+		engine.env.after_frame = [menu, id]() {
+			menu.open_menu_asset("engine/menus/stage/stage.menu");
+			pick = std.global("stage_select").get();
+			if(std.is_function(pick))
+				pick(id);
+		};
+	}
+
+	//A tile dragged onto a view, like a file of the list. It has to be on this computer: a model that shows its preview is,
+	//a picture or a video after Load
+	drag(file, source) {
+		if(nanogui.show_mode())
+			return;
+		path = team_projects_asset_path(project.name, file);
+		if(team_projects_state(taken, project.name, file) != "same") {
+			cached = team_projects_cache_path(file);
+			if(!fileio.is_file(cached)) {
+				select(file);
+				use("load");
+				say("Loading. Drag it again when it is here.");
+				return;
+			}
+			r = team_projects_take(cached, project.name, file);
+			if(r.error != "") {
+				say(r.error, true);
+				return;
+			}
+			taken = team_projects_config();
+			foot_dirty = true; //(not the tiles: the drag belongs to one of them)
+		}
+		full = fileio.absolute_path(path);
+		source.begin_dragdrop([type = "files", source = "filebrowser", path = full, paths = [full], ghost = file.name]);
+	}
+}

@@ -1,3 +1,3 @@
-# Skill - View Images
+# Skill - Curl
 
-Adds a tool to inspect images on the filesystem.
+Adds curl tools.

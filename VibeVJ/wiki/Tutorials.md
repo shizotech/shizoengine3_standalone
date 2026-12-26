@@ -8,6 +8,10 @@ takes you through them in the order you need them, and links to the part that sa
 
 ## The tutorials
 
+**In the program itself** a small window leads through a first show: click *First show, step by step* on the
+[start screen](Getting-Started.md#the-start-screen) of an empty project, or find it with Ctrl + K. It waits for you at every step (open a Clipview, start a clip, lay a second one over it,
+the beat, the projector, save) and ticks it off when it is done; *How?* opens the wiki at the right place.
+
 Start with the first one if VibeVJ is new to you. After that, take them in any order: each one says what it needs.
 
 | Tutorial | You build | Time |

@@ -1,0 +1,388 @@
+#include "engine/team/team_projects"
+
+//"Save to L300" in the inspector of the Stage menu: the selected object with what hangs on it, the LEDs on it and the
+//clips that are picked, as a device (engine/stage/stage_device.shio) into a project of the L300 app. Only there when the
+//address of the app is set ("Announce", Devices > Network > Web remote > Pairing and controls), as the switch in the
+//Assets tab (src/menu/assetbrowser/team_projects_menu.shio), where it is fetched again.
+//
+//A thread asks the app, takes the picture and sends the file; it only writes members here and sets `dirty`: the
+//inspector is built again in tick(), out of sync3d() of the editor.
+
+DEVICE_SAVE_SHOT = vec2f(480, 300);     //the picture, captured at twice its size
+DEVICE_SAVE_DIM = 0.4;                  //a model with LEDs is this bright in the picture
+DEVICE_SAVE_FRESH_MS = 60000;           //the projects are asked for again after this long
+
+class stage_device_save {
+	editor = None;
+	open_id = "";           //the object whose form is open
+	name = "";
+	projects = None;        //those a device can be saved in: [[id, name], ...], None until they came
+	asked_at = 0;
+	project_id = 0;
+	parts = None;           //stage_device_parts()
+	picked = None;          //key of a clip -> true
+	status = "";
+	bad = false;
+	exists = false;         //there is one of that name: Save asks to replace it
+	busy = false;
+	dirty = false;
+	shot_view = None;
+	shot = None;            //[stage, leds, leds_revision, scene, bounds]: what shot_view shows
+	thread = None;
+
+	__init__(editor) {
+		this.editor = editor;
+	}
+
+	//The address of the app, "" without one
+	address() {
+		remote = editor.engine.env.web_remote ?? None;
+		url = remote ? std.string(remote.config.announce_url ?? "").strip() : "";
+		return url.starts("http") && url.contains("/vibevj/") ? url.removesuffix("/") : "";
+	}
+
+	//The section of the object o in the inspector
+	build(parent, o) {
+		if(address() == "" || !std.global("stage_devices").get())
+			return;
+		editor.section_title(parent, "Device");
+		if(open_id != o.id) {
+			btn = parent.button("Save to " + TEAM_PROJECTS_NAME + "…").icon(nanogui.icon("save")).fixed_height(STAGE_ROW);
+			btn.tooltip("Saves this object, its LEDs and its animations as one device into a project of the " + TEAM_PROJECTS_NAME + " app. From there it can be put on any [[stage]]: Assets › " + TEAM_PROJECTS_NAME + "\n[[wiki:Stage#save-a-device]]");
+			btn.on_click([this, o]() { this.start(o); });
+			return;
+		}
+		w = STAGE_RIGHT_W - 16;
+		nb = editor.field_row(parent, "Name").textbox(name).anchor(0);
+		nb.on_edit([this](text) {
+			this.name = text;
+			if(this.exists) {
+				this.exists = false;
+				this.status = "";
+				this.dirty = true;
+			}
+		});
+		row = editor.field_row(parent, "Project");
+		if(!projects)
+			row.label(status == "" ? "Asking the app…" : "").anchor(0).text_color(PAL_TEXT_3);
+		else if(!projects.size())
+			row.label("None to save in").anchor(0).text_color(PAL_CUE)
+				.tooltip("A project needs a folder in the app that you may write to: open the project there, Dateien");
+		else {
+			names = [];
+			list = [];
+			at = 0;
+			if(!project_id) {
+				names.push_back("Pick a project");
+				list.push_back([id = 0, name = ""]);
+			}
+			for(p : projects) {
+				if(p.id == project_id)
+					at = names.size();
+				names.push_back(p.name);
+				list.push_back(p);
+			}
+			row.combobox().items(names).selected(at).anchor(0).on_change([this, list](i, text) {
+				if(i >= 0 && i < list.size())
+					this.project_id = list[i].id;
+				this.exists = false;
+				this.status = "";
+				this.dirty = true;
+			});
+		}
+		leds = parts.leds;
+		editor.field_row(parent, "LEDs").label(leds ? leds + " on " + parts.strips + (parts.strips == 1 ? " strip" : " strips") : "None on this object").anchor(0)
+			.text_color(leds ? PAL_TEXT_2 : PAL_CUE);
+		for(i = 0; i < parts.clips.size(); i++) {
+			c = parts.clips[i];
+			box = editor.field_row(parent, i == 0 ? "Animations" : "").pushbutton(c.name).anchor(0).pushed(picked.has(c.key));
+			box.tooltip(c.live ? "Runs now. Goes along when it is on" : "Goes along when it is on");
+			box.on_change([this, c](v) {
+				if(v)
+					this.picked[c.key] = true;
+				else if(this.picked.has(c.key))
+					this.picked.erase(c.key);
+			});
+		}
+		for(i = 0; i < parts.others.size(); i++)
+			editor.field_row(parent, i == 0 && !parts.clips.size() ? "Animations" : "").label(parts.others[i]).anchor(0).text_color(PAL_TEXT_2);
+		if(status != "")
+			parent.label(status).wrap(true).fixed_width(w).text_color(bad ? PAL_DANGER : (exists ? PAL_CUE : PAL_TEXT_2));
+		btns = parent.widget().fixed_height(STAGE_ROW + 4);
+		save_btn = btns.button(busy ? "Saving…" : (exists ? "Replace it" : "Save")).anchor_left(0).anchor_right(92).fixed_height(STAGE_ROW)
+			.enabled(!busy && project_id != 0);
+		save_btn.on_click([this]() { this.save(); });
+		close_btn = btns.button("Close").anchor_right(0).fixed_width(84).fixed_height(STAGE_ROW);
+		close_btn.on_click([this]() {
+			this.open_id = "";
+			this.dirty = true;
+		});
+	}
+
+	start(o) {
+		if(nanogui.show_mode() || busy)
+			return;
+		open_id = o.id;
+		dev = o.device ?? None;
+		name = dev ? dev.name : o.name;
+		status = "";
+		bad = false;
+		exists = false;
+		parts = std.global("stage_devices").get().parts(o.id);
+		picked = std.json();
+		for(c : parts.clips) {
+			if(c.live)
+				picked[c.key] = true;
+		}
+		dirty = true;
+		if(!projects || std.millis_steady() - asked_at > DEVICE_SAVE_FRESH_MS)
+			ask(o);
+		else
+			choose(o);
+	}
+
+	//The project it was saved in before, else the one its model came from, else one that is called like it. None of
+	//them: the user picks, a device would land in the wrong one
+	choose(o) {
+		project_id = projects.size() == 1 ? projects[0].id : 0;
+		dev = o.device ?? None;
+		want = dev ? std.string(dev.project ?? "") : "";
+		best = 1;
+		for(p : projects) {
+			k = 1;
+			if(std.string(p.id) == want)
+				k = 5;
+			else if(std.string(o.source ?? "").contains("/" + TEAM_PROJECTS_NAME + "/" + team_projects_safe_name(p.name) + "/"))
+				k = 4;
+			else if(p.name.lowercase() == o.name.lowercase())
+				k = 3;
+			else if(o.name.lowercase().contains(p.name.lowercase()) || p.name.lowercase().contains(o.name.lowercase()))
+				k = 2;
+			if(k > best) {
+				best = k;
+				project_id = p.id;
+			}
+		}
+	}
+
+	ask(o) {
+		projects = None;
+		url = address();
+		thread = std.thread([this, url, o]() {
+			r = team_projects_get(url, "");
+			list = [];
+			for(p : r.ok ? r.data.projects : []) {
+				if(p.save ?? false)
+					list.push_back([id = p.id, name = p.name]);
+			}
+			list.sort_by("name");
+			if(r.ok) {
+				this.asked_at = std.millis_steady();
+				this.projects = list;
+				this.choose(o);
+			}
+			else {
+				this.status = r.error;
+				this.bad = true;
+			}
+			this.dirty = true;
+		});
+		thread.run();
+	}
+
+	project_name() {
+		for(p : projects ?? []) {
+			if(p.id == project_id)
+				return p.name;
+		}
+		return "";
+	}
+
+	say(text, is_bad = false) {
+		status = text;
+		bad = is_bad;
+		dirty = true;
+	}
+
+	save() {
+		if(busy || nanogui.show_mode())
+			return;
+		title = std.string(name).strip();
+		if(title == "") {
+			say("Give it a name first.", true);
+			return;
+		}
+		made = std.global("stage_devices").get().collect(open_id, title, picked);
+		if(!made.device) {
+			say(made.error, true);
+			return;
+		}
+		busy = true;
+		replace = exists;
+		exists = false;
+		say("Taking its picture…");
+		prepare(made.device);
+		url = address();
+		pid = project_id;
+		oid = open_id;
+		thread = std.thread([this, made, title, url, pid, oid, replace]() {
+			try {
+				this.send(made.device, title, url, pid, oid, replace);
+			}
+			catch(e) {
+				this.say("Not saved: " + e, true);
+			}
+			this.busy = false;
+			this.dirty = true;
+		});
+		thread.run();
+	}
+
+	//(thread)
+	send(dev, title, url, pid, oid, replace) {
+		dir = team_projects_cache_root() + "/devices";
+		fileio.mkdir(dir);
+		tag = std.random_hash(8);
+		path = dir + "/" + tag + ".vibevj";
+		picture = dir + "/" + tag + ".png";
+		try {
+			std.sleep(400); //(a few frames: the LEDs of a view that was just made are there)
+			shot_view.capture(picture, 2.0);
+		}
+		catch(e) {
+			std.warn("Device: no picture: " + e);
+		}
+		shot = None;
+		error = std.global("stage_devices").get().write(dev, path, fileio.is_file(picture) ? picture : "");
+		if(error == "") {
+			say("Saving " + team_projects_size_text(fileio.file_info(path)["size"]) + "…");
+			r = team_projects_save_device(url, pid, title, path, replace);
+			error = r.error;
+			exists = r.exists;
+			if(r.ok) {
+				o = stage_find(editor.the_stage(), oid);
+				if(o && (o.device ?? None))
+					o.device.project = std.string(pid);
+				text = "Saved in " + project_name() + ".";
+				if(dev.left_out.size()) {
+					text += " Not in it: ";
+					for(i = 0; i < dev.left_out.size() && i < 3; i++)
+						text += (i ? ", " : "") + fileio.file_name(dev.left_out[i].path) + (dev.left_out[i].why == "too big" ? " (too big)" : (dev.left_out[i].why == "script" ? " (a script)" : " (not found)"));
+					text += dev.left_out.size() > 3 ? " and " + (dev.left_out.size() - 3) + " more." : ".";
+				}
+				say(text);
+			}
+			else if(r.exists)
+				say("“" + title + "” is in " + project_name() + " already. Replace it? The app keeps the old version.");
+		}
+		if(error != "")
+			say(error, true);
+		for(f : [path, picture]) {
+			if(fileio.is_file(f))
+				fileio.remove(f);
+		}
+	}
+
+	//The picture: only the objects of the device and its LEDs, in the colours they have now, from the front, a little from
+	//the side and above. A view of its own out of sight (not hidden: a hidden widget has no size to capture)
+	prepare(dev) {
+		engine = editor.engine;
+		ids = std.json();
+		objects = [];
+		list = [open_id];
+		for(i = 0; i < list.size(); i++) {
+			ids[list[i]] = true;
+			for(c : stage_children(editor.the_stage(), list[i]))
+				list.push_back(c.id);
+		}
+		lo = None;
+		hi = None;
+		for(o : editor.the_stage().objects) {
+			if(!ids.has(o.id))
+				continue;
+			c = o.copy();
+			c.folder = "";
+			objects.push_back(c);
+			m = stage_model_get(o);
+			if(m && m.ok && m.bounds) {
+				b = stage_world_box(stage_world_matrix(editor.the_stage(), o), m.bounds);
+				lo = lo ? [x = math.min(lo.x, b.min.x), y = math.min(lo.y, b.min.y), z = math.min(lo.z, b.min.z)] : b.min;
+				hi = hi ? [x = math.max(hi.x, b.max.x), y = math.max(hi.y, b.max.y), z = math.max(hi.z, b.max.z)] : b.max;
+			}
+		}
+		//(what the device hangs on is not in the picture: it stands where it stands on the stage)
+		top = objects[0];
+		for(o : objects) {
+			if(o.id == open_id)
+				top = o;
+		}
+		parent = top.parent ? stage_find(editor.the_stage(), top.parent) : None;
+		for(guard = 0; parent && guard < 50; guard++) {
+			c = parent.copy();
+			c.folder = "";
+			c.visible = 0;
+			objects.push_back(c);
+			parent = c.parent ? stage_find(editor.the_stage(), c.parent) : None;
+		}
+		leds = std.json();
+		for(i = 0; i < engine.stage_leds.size(); i++) {
+			mapper = engine.stage_leds[i];
+			groups = [];
+			for(g : mapper.groups) {
+				if(g.place.hangs_on && ids.has(g.place.hangs_on))
+					groups.push_back(g);
+			}
+			if(groups.size())
+				leds[engine.stage_leds.key(i)] = [name = mapper.name, aspect = mapper.aspect, shader = mapper.shader, groups = groups];
+		}
+		s = stage_new();
+		s.objects = objects;
+		if(!shot_view) {
+			shot_view = editor.root.view3d().position(vec2f(-2 * DEVICE_SAVE_SHOT.x, 0)).fixed_size(DEVICE_SAVE_SHOT).background(vec4f(12 / 255.0, 10 / 255.0, 18 / 255.0, 1.0));
+			shot_view.distance_range(0.001, 100000.0);
+			shot_view.on_prepare([this]() { this.draw_shot(); });
+		}
+		shot_view.clear();
+		shot = [stage = s, holder = [stage_leds = leds, stage_leds_revision = 1], scene = stage3d_scene(shot_view), dimmed = std.json()];
+		if(!lo) {
+			lo = [x = -0.5, y = -0.5, z = -0.5];
+			hi = [x = 0.5, y = 0.5, z = 0.5];
+		}
+		dx = hi.x - lo.x;
+		dy = hi.y - lo.y;
+		dz = hi.z - lo.z;
+		size = math.max(0.05, math.sqrt(dx * dx + dy * dy + dz * dz));
+		shot_view.camera([target = [x = (lo.x + hi.x) / 2.0, y = (lo.y + hi.y) / 2.0, z = (lo.z + hi.z) / 2.0],
+			yaw = 0.35, pitch = dz < 0.35 * math.max(dx, dy) ? 0.95 : 0.3, fov = 35.0, distance = size * 1.55]);
+	}
+
+	draw_shot() {
+		if(!shot)
+			return;
+		shot.scene.sync_stage(shot.stage, 1, [], false);
+		//(the light of the LEDs, bright on a dimmed model)
+		shot.scene.sync_leds(shot.holder, shot.stage, 1, true);
+		for(o : shot.stage.objects) {
+			rec = shot.scene.stage_items[o.id] ?? None;
+			if(!rec || !rec.built || shot.dimmed.has(o.id) || o.kind == "splat")
+				continue;
+			shot.dimmed[o.id] = true;
+			m = stage_model_get(o);
+			for(i = 0; i < rec.parts.size() && i < m.parts.size(); i++) {
+				c = m.parts[i].color ?? [0.62, 0.62, 0.64];
+				k = shot.holder.stage_leds.size() ? DEVICE_SAVE_DIM : 1.0;
+				shot_view.item(rec.parts[i], [color = vec4f(c[0] * k, c[1] * k, c[2] * k, 1.0)]);
+			}
+		}
+	}
+
+	//Every frame of the editor
+	tick() {
+		if(open_id != "" && !busy && !(editor.selected.size() == 1 && editor.selected[0] == open_id))
+			open_id = "";
+		if(!dirty)
+			return;
+		dirty = false;
+		editor.build_inspector();
+	}
+}

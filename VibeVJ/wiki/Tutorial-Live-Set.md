@@ -16,7 +16,7 @@ Each row is a layer, each cell a clip. A click on a clip starts it on its layer,
 stops. Layer 1 is the top row: it is laid over Layer 2, Layer 2 over Layer 3. So backgrounds go into a lower row, and
 what lies on top of them into a higher one. More: [Layers](Clipview.md#layers).
 
-1. Start a new project and click the *Clipview* tile.
+1. Start a new project and click *Clipview* at the bottom of the [start screen](Getting-Started.md#the-start-screen).
 2. The Clipview has 3 layers and 4 columns. The window *Preview* at the bottom left shows the finished picture.
 
 ## The backgrounds: Layer 2
@@ -42,13 +42,11 @@ One clip can have a fade of its own: select it (click its name tag), then in the
 
 1. From `Shaders` › `Sources` › `Patterns`, drag *InstanceGrid* onto the first cell of *Layer 1*, *FoldFractal* onto
    the second.
-2. Start *InstanceGrid*. The *Preview* shows only the grid: the background is gone.
-
-The blend mode of a new layer is *No Blend*: its clip covers everything below. Lay it over the background instead:
-
-3. In the cell of *Layer 1* on the left, set the blend mode (the list above the picture) to *Add*.
-4. Raise *Mix* to 1. The grid is now added over the background.
-5. Try *Multiply* (the overlay darkens the background) and *Mix* (a crossfade of the two layers).
+2. Start *InstanceGrid*. The *Preview* shows the grid over the background: the blend mode of a new layer is *Add*.
+3. In the cell of *Layer 1* on the left, pull *Mix* down: the grid gets weaker. Set it back to 1.
+4. Try other blend modes (the list above the picture): *Multiply* (the overlay darkens the background), *Mix* (a
+   crossfade of the two layers) and *No Blend* (the overlay covers everything below).
+5. Set it back to *Add*.
 
 The blend modes are listed on [Layers](Clipview.md#layers). *Master* is the brightness of a layer: pull it down to fade
 a layer out by hand.

@@ -11,7 +11,7 @@ one into the next through their ports. At the end it goes into a clip.
 
 ## The source: a pattern
 
-1. Start a new project (*Projects* › *New project*) and click the *Patchview* tile.
+1. Start a new project (*Projects* › *New project*) and click *Patchview* at the bottom of the [start screen](Getting-Started.md#the-start-screen).
 2. In the *Assets* tab, go to `Shaders` › `Sources` › `Patterns` and drag *InstanceGrid* to the left of the Patchview.
 3. It shows a grid of shapes that grow and shrink in a wave. Click *Controls* to open them; drag the lower right
    corner of the window to make it taller.

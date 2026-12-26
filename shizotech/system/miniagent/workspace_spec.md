@@ -40,6 +40,12 @@ The session agent writes the full conversation to `chat.json` after each agent t
 tool start (so a crash keeps the latest conversation), and a matching terminal result to
 `chat.json.result.json` before announcing completion. `chat.json` is the only source of truth
 for the UI's chat; `session.json.events` is a bounded live/replay window, not a transcript copy.
+When a turn reaches a terminal status, `SessionManager.finish_terminal` folds the replay window
+(`ws_fold_events`): consecutive reasoning / text deltas of one block become one `delta` event
+with the block's full text and the last delta's `seq`, so a finished session does not keep
+hundreds of one-token events. The stream while the turn runs is still raw, and `chat.json`
+remains the transcript. Terminal `session.json` files written before this fold are folded and
+persisted when the session manager loads them.
 
 Workspaces are bound to physical directories and can be nested. `parent` is a workspace id;
 a child created without an explicit path goes below the parent's directory. A top-level
@@ -80,6 +86,7 @@ Routes:
   `medium` and accepts `low`, `medium` or `high`. At most `max_sessions` sessions run at once; a session created
   while all slots are busy is accepted as `status = "queued"` and started when a slot frees.
 - `GET /api/sessions/<id>` includes the complete `chat_history` plus in-flight `live_text`; the event array is only a bounded replay window and must not be used as the full transcript. While a turn runs it also has `turn` (the turn so far as items, below) and `turn_seq` (the `seq` of the last event that is in it), and its `status` is the current one.
+  - The web page asks for a **chunk**: `?history_max_bytes=<n>&history_view=web` returns the newest messages (at most `n` serialized bytes, images/audio payloads dropped, very long text clipped) with `chat_history_total`, `chat_history_offset`, `chat_history_count` and `chat_history_more`. `?history_before=<offset>&history_max_bytes=<n>&history_view=web` returns the chunk before it. Without these parameters the complete history is returned. A long transcript then does not time out over ShizoNet (`web_ui.shio` proxy, `dashboard.js`).
 - `GET /api/sessions/<id>/events?since=<seq>&wait=<ms>` => `{session_id, status, seq, terminal, events}`: the events of the stream as JSON. It answers at once when there are newer ones or the session is terminal, otherwise when one arrives or after `wait` (at most 10 s). For a caller that cannot hold an SSE stream: a node that serves another node's session (`web_ui_remote_stream`).
 - `DELETE /api/sessions/<id>` stops the worker if needed and permanently removes that session's stored files.
 - `POST /api/sessions/<id>/prompt` body `{prompt, reasoning_effort?}`; an effort override is persisted,

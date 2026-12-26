@@ -217,8 +217,7 @@ clean up the repository", "check the server logs every 2 days at 06:00" (`schedu
 "check the service every 5 minutes" (`schedule.every: 5m`),
 "fix GitHub issues from 05:00 to 10:00". Goals are Markdown files in
 `.agentspace/goals/<status>/<id>/goal.md` (front matter = schedule + policy, body = the
-instructions); the Node's own workspace scheduler Ã¢â‚¬â€ plain code Ã¢â‚¬â€ activates each window exactly once, applies
-the stop policy at the window end, retries, verifies and reports. Contract: `goals_spec.md`.
+instructions); the Node's own workspace scheduler — plain code — activates each window exactly once, asks a running task to finish gracefully at the window end (no hard stop by default), retries, verifies and reports. Contract: `goals_spec.md`.
 The Node's own goal store is `std.user_path()/miniagent/node/.agentspace`; every project workspace
 also has its own `.agentspace`, and all registered workspace schedulers run at node startup.
 
@@ -586,12 +585,15 @@ shz web_ui_selftest.shio         the web interface under browser load, stub host
                                  the session stream) -> 56 checks
 shz goals_selftest.shio         time zones / DST, front matter, validation, the scheduler
                                  (activation once per window, restart recovery, misfire
-                                 policies, retries, stop policy, invalid edits, conflicts,
+                                 policies, retries, graceful window-end finish, invalid edits, conflicts,
                                  pause, dry run, verification, capacity, a manual run does
                                  not yield to interactive use, a refused dispatch is
                                  notified, day and minute interval schedules, agent goal
                                  tools, stall watchdog, a run request and a finished run
-                                 wake the loop), fake host + fake clock -> 236 checks
+                                 wake the loop), fake host + fake clock -> 246 checks
+shz tests/goal_window_end_blind_test.shio  blind test of window-end policy: checkpoint
+                                  notifies and asks to finish gracefully without a hard stop,
+                                  grace reminder, cancel stop, drain, idempotency -> 29 checks
 shz architecture_selftest.shio   the architecture board: model file, merge of a re-sync,
                                  pending edits, analyze / plan / apply jobs on a fake
                                  host, restart, the job role (adaptive), the split of a big

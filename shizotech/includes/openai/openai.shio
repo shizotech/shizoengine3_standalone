@@ -77,6 +77,7 @@ class openai_stream
 		stream_text = "";
 		stream_raw = "";
 		repetition_check = 0;
+		last_error = "";
 		
 		_chunked_stream = "";
 		
@@ -153,6 +154,7 @@ class openai_stream
 			
 			if(chunk.error ?? false)
 			{
+				last_error = std.string(chunk.error.message ?? chunk.error);
 				if(chunk.error.message.strip() != "not found")
 					std.error("Chunk error (2): ", chunk.error.message);
 				return None;
@@ -255,6 +257,10 @@ class openai_stream
 	
 	_chunked_stream = "";
 	
+	//The error message of the last answer of the server (e.g. a 400 "the request exceeds the available context size");
+	//"" when the last stream had none. The retry loops of openai_api give up on it (2026-12-11).
+	last_error = "";
+
 	//For debugging
 	_last_raw = None;
 	//_body = None;
@@ -319,6 +325,42 @@ class toolset
 class openai_api
 {
 	managed stream = None;
+
+	// Retries of a request that brings nothing back (no text, no reasoning, no tool call): the server refuses it (400:
+	// too long for the context, no credit) or is not reachable. Before 2026-12-11 the loops retried every second
+	// without end (a bot with a 10k context sent 1227 refused requests in 20 minutes and kept the GPU busy). Now the
+	// wait doubles (1 s, 2 s, 4 s ... 30 s) and after max_empty_tries in a row ask() / task() give up with
+	// std.error and return what they have; the same server error three times in a row gives up at once.
+	// 0 = retry without end (the old behaviour).
+	max_empty_tries = 8;
+	_empty_tries = 0;
+	_same_error = 0;
+	_prev_error = "";
+
+	// true: give up (called after a pass that brought nothing)
+	_give_up_after_empty()
+	{
+		_empty_tries++;
+		err = std.string(stream.last_error ?? "");
+		if(err && err == _prev_error)
+			_same_error++;
+		else
+			_same_error = err ? 1 : 0;
+		_prev_error = err;
+		if(max_empty_tries > 0 && (_empty_tries >= max_empty_tries || _same_error >= 3)) {
+			std.error("openai: giving up after " + _empty_tries + " empty answers" + (err ? " (" + err + ")" : "") + ".");
+			return true;
+		}
+		return false;
+	}
+
+	_retry_wait()
+	{
+		ms = 1000;
+		for(i = 1; i < _empty_tries && ms < 30000; i++)
+			ms *= 2;
+		std.sleep(ms < 30000 ? ms : 30000);
+	}
 
 	body = [];
 	ts = None;
@@ -441,11 +483,14 @@ class openai_api
 		completion_finished = false;
 		completion_tries = 0;
 		full_answer = "";
+		_empty_tries = 0;
+		_same_error = 0;
+		_prev_error = "";
 		
 		for(!completion_finished) {
 			
 			if(completion_tries) {
-				std.sleep(1000);
+				_retry_wait();
 				std.print("Retry #" + completion_tries);
 			}
 			
@@ -493,6 +538,13 @@ class openai_api
 			
 			if(stream._stop_stream)
 				return full_answer;
+
+			if(!completion_finished) {
+				if(answer_content.content || answer_content.reasoning)
+					_empty_tries = 0;
+				else if(_give_up_after_empty())
+					return full_answer;
+			}
 		}
 		
 		return full_answer;
@@ -543,13 +595,16 @@ class openai_api
 		completion_finished = false;
 		completion_tries = 0;
 		full_answer = "";
+		_empty_tries = 0;
+		_same_error = 0;
+		_prev_error = "";
 		
 		elapsed_ms = std.millis();
 
 		for(!completion_finished) {
 			
 			if(completion_tries) {
-				std.sleep(1000);
+				_retry_wait();
 				std.print("Retry #" + completion_tries);
 			}
 			
@@ -558,6 +613,7 @@ class openai_api
 			completion_tries++;
 			
 			parallel_tool_calls = [];
+			got_tool_calls = false;
 			
 			streamed_response = "";
 			streamed_reasoning = "";
@@ -752,6 +808,8 @@ class openai_api
 					parallel_tool_calls = std.json();	
 					streamed_response = "";
 					streamed_reasoning = "";
+					got_tool_calls = true;
+					_empty_tries = 0;
 					
 					if(stream._stop_stream)
 						break;
@@ -795,6 +853,13 @@ class openai_api
 			
 			if(stream._stop_stream)
 				return full_answer;
+
+			if(!completion_finished) {
+				if(streamed_response || streamed_reasoning || got_tool_calls)
+					_empty_tries = 0;
+				else if(_give_up_after_empty())
+					return full_answer;
+			}
 		}
 		
 		return full_answer;		
@@ -918,6 +983,15 @@ class openai_api
 		body.temperature = old_temperature;
 		
 		return result_json;
+	}
+
+	// An upper bound of the tokens of the next request without asking the server: the characters of the whole body
+	// (messages, tools) and the prompt, two characters per token (text has three to four; JSON, code and German words
+	// with umlauts fewer). For "is this far below the limit": below, token_count_prompt is not needed. 2026-12-11: on a
+	// server without a prefix cache token_count_prompt costs a whole prompt evaluation (70 s for 71k tokens measured)
+	// before every task.
+	token_estimate(prompt) {
+		return (std.len(std.string(body)) + std.len(std.string(prompt ?? ""))) / 2;
 	}
 
 	token_count_prompt(prompt) {

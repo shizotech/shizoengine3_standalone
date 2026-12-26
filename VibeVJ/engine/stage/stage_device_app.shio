@@ -1,0 +1,316 @@
+// ============================================================================
+// stage_device_app.shio — devices of the stage in the running VibeVJ (stage_device.shio is the file)
+//
+// stage_device_parts(engine, id)      what there is to save of the object id: its LEDs, and the animations to pick from
+// stage_device_collect(engine, ...)   the device with the picked animations, ready for stage_device_write()
+// stage_device_restore(engine, dev)   a device that was read and unpacked: onto the stage, its LEDMapper and its
+//                                     animations in a view tab of its own. A second copy of a device goes into the
+//                                     LEDMapper the first one is in: they show the same picture
+// stage_device_beside(engine, dev)    the x where one more of it stands free, next to those that are there
+// std.global("stage_devices")         [parts, collect, write] for the Stage menu, which is a module of its own
+//
+// The parts are views as a project saves them (their state and their controls), so all of their settings come along.
+// Needs stage.shio, stage_leds.shio and stage_device.shio included before it, and engine.env of the running app.
+// ============================================================================
+
+STAGE_DEVICE_MAPPER = "assets/Mapping/LEDMapper.asset";
+STAGE_DEVICE_EFFECT = "3D effect";
+
+//Whether a generator is one the picture of an LEDMapper can be taken from (the views and shaders, not their inner parts)
+stage_device_source(engine, mapper) {
+	in_ctrl = mapper.dispatch("get_default_input");
+	links = in_ctrl ? in_ctrl.incoming_links() : [];
+	if(!links.size())
+		return None;
+	best = None;
+	best_live = "";
+	for(i = 0; i < engine.ai_interfaces.size(); i++) {
+		gen = engine.ai_interfaces[i] ? engine.ai_interfaces[i].target : None;
+		if(!gen)
+			continue;
+		try {
+			live = std.string(gen.get_live_path());
+			if(std.string(gen.path).replace("\\", "/").contains("engine/assets/") || picture_output(gen) != links[0])
+				continue;
+			//(a clip and the Clipview around it: the outer one)
+			if(!best || live.size() < best_live.size()) {
+				best = gen;
+				best_live = live;
+			}
+		}
+		catch(e) {}
+	}
+	return best;
+}
+
+//The LEDMappers with LEDs on the objects: [[gen, state (only their groups), source (a generator or None)], ...]
+stage_device_mappers(engine, ids) {
+	out = [];
+	for(i = 0; i < engine.ai_interfaces.size(); i++) {
+		face = engine.ai_interfaces[i];
+		if(!face || !face.target)
+			continue;
+		try {
+			if(!face.has_query("add_path_segment"))
+				continue;
+			data = face.target.save_state(false).data;
+			scenes = stage_device_scenes(data.fixture_scenes, ids);
+			if(!scenes.size())
+				continue;
+			state = data.copy();
+			state.fixture_scenes = scenes;
+			out.push_back([gen = face.target, state = state, source = stage_device_source(engine, face.target)]);
+		}
+		catch(e) {
+			std.warn("Device: an LEDMapper could not be read: " + e);
+		}
+	}
+	return out;
+}
+
+//[leds, strips, clips: [[key, name, live], ...] (what can be picked), others: [names] (always along)]
+stage_device_parts(engine, id) {
+	ids = std.json();
+	for(o : stage_device_objects(engine.stage, id))
+		ids[o.id] = true;
+	res = [leds = 0, strips = 0, clips = [], others = []];
+	n = 0;
+	for(m : stage_device_mappers(engine, ids)) {
+		for(sc : m.state.fixture_scenes) {
+			for(g : sc.groups) {
+				if(g.color_source == "effect" && !res.others.has_value(STAGE_DEVICE_EFFECT))
+					res.others.push_back(STAGE_DEVICE_EFFECT);
+				res.strips += g.segments.size();
+				for(seg : g.segments)
+					res.leds += std.int(seg.width * seg.height);
+			}
+		}
+		if(m.source) {
+			clips = m.source.dispatch("clip_list");
+			if(std.is_list(clips)) {
+				for(c : clips)
+					res.clips.push_back([key = n + "/" + c.key, name = c.name, live = c.live]);
+			}
+			else
+				res.others.push_back(fileio.pure_name(std.string(m.source.path).replace("\\", "/")));
+		}
+		n++;
+	}
+	return res;
+}
+
+//The device: picked: key of a clip (stage_device_parts) -> true. As stage_device_make()
+stage_device_collect(engine, id, name, picked) {
+	ids = std.json();
+	for(o : stage_device_objects(engine.stage, id))
+		ids[o.id] = true;
+	leds = [];
+	n = 0;
+	mappers = stage_device_mappers(engine, ids);
+	for(m : mappers) {
+		entry = [state = m.state, node = m.gen.node.serialize_json(false), animations = [], source = None];
+		for(sc : m.state.fixture_scenes) {
+			for(g : sc.groups) {
+				if(g.color_source == "effect" && !entry.animations.has_value(STAGE_DEVICE_EFFECT))
+					entry.animations.push_back(STAGE_DEVICE_EFFECT);
+			}
+		}
+		if(m.source) {
+			state = m.source.save_state(false);
+			node = m.source.node.serialize_json(false);
+			path = m.source.get_relative_path().replace("\\", "/");
+			clips = m.source.dispatch("clip_list");
+			if(std.is_list(clips)) {
+				keep = std.json();
+				for(c : clips) {
+					if(picked.has(n + "/" + c.key)) {
+						keep[c.key] = true;
+						entry.animations.push_back(c.name);
+					}
+				}
+				stage_device_clip_nodes(node, state.data, keep);
+				state.data = stage_device_clips(state.data, keep);
+			}
+			else
+				entry.animations.push_back(fileio.pure_name(path));
+			entry.source = [path = path, state = state, node = node];
+		}
+		leds.push_back(entry);
+		n++;
+	}
+	made = stage_device_make(engine.stage, id, name, leds, "VibeVJ");
+	if(made.device) {
+		//Saved again it is the same device, and a copy loaded here goes to the LEDs of this one
+		o = stage_find(engine.stage, id);
+		o.device = [id = made.device.id, name = name, project = (o.device ?? None) ? (o.device.project ?? "") : ""];
+		for(m : mappers)
+			m.gen.dispatch("mark_device", [ids = ids, device = made.device.id]);
+	}
+	return made;
+}
+
+//The open LEDMapper that holds this device already, None without one
+stage_device_known(engine, device_id) {
+	for(i = 0; i < engine.ai_interfaces.size(); i++) {
+		face = engine.ai_interfaces[i];
+		try {
+			if(!face || !face.target || !face.has_query("add_path_segment"))
+				continue;
+			for(sc : face.target.save_state(false).data.fixture_scenes) {
+				for(g : sc.groups) {
+					if((g.device ?? "") == device_id)
+						return face.target;
+				}
+			}
+		}
+		catch(e) {}
+	}
+	return None;
+}
+
+//A view tab with the picture on the left and its LEDMapper on the right, as they were saved
+stage_device_open(engine, name, entry, scenes) {
+	area = engine.env.add_view_tab(name);
+	if(!area)
+		return "No view tab could be opened.";
+	src = entry.source;
+	source = None;
+	mapper = None;
+	note = "";
+	if(src && src.path && (fileio.exists(src.path) || std.string(src.path).starts("assets/Views/"))) {
+		source = area.add_generator(area.area, src.path);
+		if(source) {
+			area.last_added = None;
+			mapper = area.split(STAGE_DEVICE_MAPPER, "right");
+			added = area.last_added;
+			//(the LEDMapper needs more room)
+			split = added && added.owner && added.owner.is_split() ? added.owner.item.module : None;
+			sizes = split ? split.call("get_sizes") : [];
+			if(sizes.size() == 2) {
+				all = sizes[0] + sizes[1];
+				split.call("set_sizes", [all * 0.35, all * 0.65]);
+			}
+		}
+	}
+	if(!source) {
+		if(src)
+			note = fileio.pure_name(std.string(src.path)) + " is not on this computer: its LEDs have no picture yet.";
+		mapper = area.add_generator(area.area, STAGE_DEVICE_MAPPER);
+	}
+	if(!mapper)
+		return "The LEDMapper did not open.";
+	state = entry.state;
+	state.fixture_scenes = scenes;
+	mapper.load_state([data = state]);
+	mapper.node.deserialize_json(entry.node, true);
+	if(source) {
+		source.load_state(src.state);
+		source.node.deserialize_json(src.node, true);
+		out = picture_output(source);
+		in_ctrl = mapper.dispatch("get_default_input");
+		if(out && in_ctrl) {
+			in_ctrl.clear_incoming_links();
+			out.link_to(in_ctrl);
+			in_ctrl.value(out.value());
+		}
+	}
+	return note;
+}
+
+stage_device_build(engine, dev, x, y) {
+	placed = stage_device_place(engine.stage, dev, x, y);
+	engine.stage_changed();
+	res = [object = placed.object, notes = []];
+	for(entry : dev.leds) {
+		scenes = stage_device_rehang(entry.state.fixture_scenes ?? [], placed.ids, dev.id);
+		open = stage_device_known(engine, dev.id);
+		if(open) {
+			open.dispatch("insert_scenes", scenes);
+			continue;
+		}
+		engine.env.layout_step("Add view", [engine, dev, entry, scenes, res]() {
+			note = stage_device_open(engine, dev.name, entry, scenes);
+			if(note != "")
+				res.notes.push_back(note);
+		});
+	}
+	missing = stage_device_missing(dev);
+	if(missing.size()) {
+		text = missing[0];
+		for(i = 1; i < missing.size() && i < 4; i++)
+			text += ", " + missing[i];
+		res.notes.push_back("Not on this computer: " + text + (missing.size() > 4 ? " and " + (missing.size() - 4) + " more" : "") + ".");
+	}
+	return res;
+}
+
+//A device onto the stage at x, y (metres), its files on this computer already (stage_device_unpack). Changes the views:
+//not inside a draw callback. [object, notes: [texts for the user]]
+stage_device_restore(engine, dev, x = 0.0, y = 0.0) {
+	res = None;
+	engine.views_building += 1;
+	try {
+		res = stage_device_build(engine, dev, x, y);
+	}
+	catch(e) {
+		engine.views_building -= 1;
+		std.runtime_error(std.string(e));
+	}
+	engine.views_building -= 1;
+	return res;
+}
+
+//Metres to the right of the last one of this device on the stage, 0 without one
+stage_device_beside(engine, dev) {
+	x = 0.0;
+	for(o : engine.stage.objects) {
+		if(!(o.device ?? None) || o.device.id != dev.id)
+			continue;
+		m = stage_model_get(o);
+		b = m && m.ok ? m.bounds : None;
+		x = math.max(x, o.x + (b ? math.max(0.2, (b.max.x - b.min.x) * o.scale * 1.2) : 1.0));
+	}
+	return x;
+}
+
+//The queries of the live_path "stage" (stage_ai.shio) for devices
+stage_device_register(iface, engine) {
+	std.global("stage_devices").set([
+		parts = [engine](id) { return stage_device_parts(engine, id); },
+		collect = [engine](id, name, picked) { return stage_device_collect(engine, id, name, picked); },
+		write = [](dev, path, picture) { return stage_device_write(dev, path, picture); },
+	]);
+	iface.register("save_stage_device", [
+		object = "&string(): The object of the stage (id or name): the device, with all that hangs on it",
+		path = "&string(): The file to write, ending in .vibevj",
+		animations = "list(): Names of clips to take along (default: the ones that run)",
+	], [engine](args) {
+		o = stage_ai_object(engine.stage, args.object);
+		path = std.string(args.path);
+		if(!path.lowercase().ends("." + STAGE_DEVICE_EXT))
+			std.runtime_error("The file has to end in ." + STAGE_DEVICE_EXT);
+		picked = std.json();
+		for(c : stage_device_parts(engine, o.id).clips) {
+			if(std.is_list(args.animations ?? None) ? args.animations.has_value(c.name) : c.live)
+				picked[c.key] = true;
+		}
+		made = stage_device_collect(engine, o.id, o.name, picked);
+		error = made.error != "" ? made.error : stage_device_write(made.device, path);
+		if(error != "")
+			std.runtime_error(error);
+		return [ok = true, path = path, summary = made.device.summary, left_out = made.device.left_out];
+	}, "Stage: saves an object with its models, the LEDs of the LEDMapper that hang on it and its animations as one file (a device), to load it into another show or on another computer.");
+
+	iface.register("load_stage_device", [
+		path = "&string(): A .vibevj file (save_stage_device)",
+		x = "float(): Metres to the right (default 0)", y = "float(): Metres towards the audience (default 0)",
+	], [engine](args) {
+		path = std.string(args.path);
+		r = stage_device_read(path);
+		error = r.error != "" ? r.error : stage_device_unpack(r.device, path, r.names, "Devices/" + fileio.pure_name(path));
+		if(error != "")
+			std.runtime_error(error);
+		res = stage_device_restore(engine, r.device, args.x ?? 0.0, args.y ?? 0.0);
+		return [ok = true, object = stage_ai_describe(engine.stage, res.object), notes = res.notes];
+	}, "Stage: puts a device from a .vibevj file on the stage, its LEDs and animations into a view tab of their own. The same device again goes into the LEDMapper it is in already.");
+}

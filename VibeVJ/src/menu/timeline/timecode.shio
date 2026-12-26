@@ -1,5 +1,6 @@
 //Timecode and clock sync of the main timeline (#680, steps 3 and 4), for shows that run to a fixed timeline or to the
-//tempo of another program. The button TC in the bar, its popup: the source, the MIDI input, the offset, the output.
+//tempo of another program. The button TC in the bar, its popup in two parts: Follow
+//(the source, the MIDI input, the offset) and Send (tempo and beat, MIDI clock, timecode).
 //Sources the timeline chases (follows):
 //- MIDI Time Code from a MIDI input (a DAW, a show controller, a lighting desk). The MIDI module decodes the quarter
 //  frames and the full frame messages of every input (nanogui.midi_timecode(), modules/shzmodule_nanogui/mididevice.h):
@@ -25,8 +26,9 @@
 //  the Link peer of the prolink module, tempo_panel.shio). Bars stay bars: the cursor keeps its bar and takes the beat
 //  in the bar of the session (quantum 4). With start / stop sync in the session it plays and stops with it, else it
 //  plays while a Link session is there.
-//Tempo to lighting desks and Ableton Link (tempo_panel.shio, loaded at run time): the tempo and the beats of the
-//timeline go to Ableton Link, OSC, grandMA2 / grandMA3, Daslight, ChamSys and OS2L. The sender of the prolink module
+//Tempo to lighting desks, LED controllers and Ableton Link (tempo_panel.shio, loaded at run time): the tempo and the
+//beats of the timeline go to Ableton Link, LED controllers that run standalone, OSC, grandMA2 / grandMA3, Daslight,
+//ChamSys and OS2L. The sender of the prolink module
 //(prolink.tempo_out) runs on a thread of its own and is told every frame where the timeline is (after_move), like
 //MIDI clock.
 //Timecode from the decks and TCNet (deck_timecode_panel.shio, loaded at run time): SMPTE timecode from the position of a
@@ -36,6 +38,8 @@
 //Test sources: VibeVJ plays MTC into its virtual MIDI device (Shizo Virtual MIDI) and MIDI clock into a second one
 //(Shizo Test Clock), for show prep without a master and for the tests (MCP send_test_timecode, send_test_clock).
 
+TC_MUSIC_MS = 500;        //the audio analysis counts as gone after this
+TC_DROP_BEATS = 32;       //the phrase after a break
 TC_JUMP_SECONDS = 0.25;  //further off than this the cursor jumps; closer, it catches up by its steps
 TC_STEP_MAX = 3.0;       //a step of the cursor at most 3 times the step of a frame at the tempo
 TC_TEST_DEVICE = "Shizo Virtual MIDI";
@@ -345,10 +349,15 @@ class timecode_chase
 	tempo_mod = None;       //the module of tempo_panel.shio
 	tempo = None;           //the tempo panel: tempo to lighting desks and Ableton Link, None when not available
 	tempo_saved = None;     //its settings from the project while it is not available (kept for the next save)
+	music_info = None;      //what the audio analysis hears (music_message): levels, phrase, at (ms)
+	drop_beat = -1.0;       //the beat the last break ended on, -1 = none yet
 	deck_mod = None;        //the module of deck_timecode_panel.shio
 	deck_tc = None;         //timecode from the decks and TCNet, None when not available
 	deck_tc_saved = None;   //its settings from the project while it is not available
 	managed btn = None;
+	managed part_box = None;
+	managed follow_part = None;
+	managed send_part = None;
 	managed chase_btn = None;
 	managed kind_box = None;
 	managed source_box = None;
@@ -372,34 +381,30 @@ class timecode_chase
 		btn.autoclose(true);
 		pop = btn.popup().content().layout(nanogui.layout_vertical());
 		pop.fixed_width(330);
-		//Timecode from the decks and TCNet (deck_timecode_panel.shio): popups of their own to the right, this one stays
-		//short. At the top: a popup to the right opens downwards from its button, from further down it ran off the screen
-		row = pop.widget().anchor_left(0).anchor_right(0).fixed_height(26).layout(nanogui.layout_horizontal());
-		deck_btn = row.button_popup("Decks to timecode").side("right").fixed_width(165)
-			.tooltip("SMPTE timecode from the position of a deck (DJ connection: a Prolink generator), an offset per track, as Art-Net, LTC and MTC: the light and video show runs with the track that plays\n[[wiki:Timeline#timecode-from-the-decks]]");
-		deck_btn.autoclose(true);
-		tcnet_btn = row.button_popup("TCNet").side("right").fixed_width(165)
-			.tooltip("VibeVJ as the TCNet master node (like ShowKontrol / the PRO DJ LINK Bridge): the decks as layers for Resolume, ChamSys MagicQ, grandMA3\n[[wiki:Timeline#tcnet]]");
-		tcnet_btn.autoclose(true);
-		deck_pop = deck_btn.popup().content().layout(nanogui.layout_vertical());
-		deck_pop.fixed_width(330);
-		tcnet_pop = tcnet_btn.popup().content().layout(nanogui.layout_vertical());
-		tcnet_pop.fixed_width(330);
-		chase_btn = pop.controlbutton("CHASE").caption("Chase").push(true).anchor_left(0).anchor_right(0).fixed_height(28);
+		//Two parts, one shown at a time: what the timeline follows, and what it sends
+		part_box = pop.combobox().anchor_left(0).anchor_right(0).fixed_height(28).items(["Follow", "Send"]).segmented(true)
+			.tooltip("Follow: the timeline runs with a timecode, a MIDI clock or Ableton Link. Send: VibeVJ gives the tempo, the beat and timecode to other programs, desks and LED controllers");
+		part_box.on_change([this](index, text){
+			this.show_part(index);
+		});
+		follow_part = pop.widget().anchor_left(0).anchor_right(0).layout(nanogui.layout_vertical());
+		send_part = pop.widget().anchor_left(0).anchor_right(0).layout(nanogui.layout_vertical());
+		area = follow_part;
+		chase_btn = area.controlbutton("CHASE").caption("Chase").push(true).anchor_left(0).anchor_right(0).fixed_height(28);
 		chase_btn.get_button().tooltip("On: the timeline plays, stops and jumps with the source below (MIDI clock: its tempo too). MIDI-mappable.");
 		chase_btn.undoable(false);
 		chase_btn.callback([this](v){
 			this.set_on(v ? true : false);
 		});
-		pop.label("Source").font_size(13).fixed_height(18);
-		kind_box = pop.combobox().anchor_left(0).anchor_right(0).fixed_height(26).items(TC_SOURCE_NAMES)
+		area.label("Source").font_size(13).fixed_height(18);
+		kind_box = area.combobox().anchor_left(0).anchor_right(0).fixed_height(26).items(TC_SOURCE_NAMES)
 			.tooltip("MIDI Time Code or MIDI clock from the MIDI input below, or LTC (timecode as sound) that the Audio Input Analysis generator reads on its input");
 		kind_box.on_change([this](index, text){
 			if(index >= 0 && index < TC_SOURCES.size())
 				this.set_source(TC_SOURCES[index]);
 		});
-		pop.label("MIDI input").font_size(13).fixed_height(18);
-		source_box = pop.combobox().anchor_left(0).anchor_right(0).fixed_height(26)
+		area.label("MIDI input").font_size(13).fixed_height(18);
+		source_box = area.combobox().anchor_left(0).anchor_right(0).fixed_height(26)
 			.tooltip("Where MIDI Time Code or MIDI clock comes from. Any: the input that sent it last");
 		source_box.on_open([this](){
 			this.fill_sources();
@@ -408,14 +413,14 @@ class timecode_chase
 			if(index >= 0 && index < this.sources.size())
 				this.device = this.sources[index];
 		});
-		pop.label("Offset: the timecode at beat 0").font_size(13).fixed_height(18);
-		offset_box = pop.textbox(offset_text).editable(true).alignment("left").anchor_left(0).anchor_right(0).fixed_height(26)
+		area.label("Offset: the timecode at beat 0").font_size(13).fixed_height(18);
+		offset_box = area.textbox(offset_text).editable(true).alignment("left").anchor_left(0).anchor_right(0).fixed_height(26)
 			.tooltip("hh:mm:ss:ff (or seconds). A show that starts at 01:00:00:00 has its first beat there. For MTC and LTC, and for the MTC sent; MIDI clock counts from the start of the song.");
 		offset_box.on_change([this](text){
 			this.set_offset(text);
 		});
-		status_label = pop.label("No timecode yet").font_size(13).fixed_height(24);
-		test_btn = pop.pushbutton("Send test timecode").anchor_left(0).anchor_right(0).fixed_height(26)
+		status_label = area.label("No timecode yet").font_size(13).fixed_height(24);
+		test_btn = area.pushbutton("Send test timecode").anchor_left(0).anchor_right(0).fixed_height(26)
 			.tooltip("Plays MTC from the offset at 25 fps into the virtual MIDI device (" + TC_TEST_DEVICE + "): rehearse the chase without a master. Select that input above or Any.");
 		test_btn.on_change([this](v){
 			if(v)
@@ -424,9 +429,37 @@ class timecode_chase
 				this.sender.stop();
 		});
 
+		//Timecode from the decks and TCNet (deck_timecode_panel.shio): popups of their own to the right, this one stays
+		//short. At the top: a popup to the right opens downwards from its button, from further down it ran off the screen
+		area = send_part;
+		row = area.widget().anchor_left(0).anchor_right(0).fixed_height(28).layout(nanogui.layout_horizontal());
+		deck_btn = row.button_popup("Decks to timecode").side("right").fixed_width(164).fixed_height(26)
+			.tooltip("SMPTE timecode from the position of a deck (DJ connection: a Prolink generator), an offset per track, as Art-Net, LTC and MTC: the light and video show runs with the track that plays\n[[wiki:Timeline#timecode-from-the-decks]]");
+		deck_btn.autoclose(true);
+		tcnet_btn = row.button_popup("TCNet").side("right").fixed_width(156).fixed_height(26)
+			.tooltip("VibeVJ as the TCNet master node (like ShowKontrol / the PRO DJ LINK Bridge): the decks as layers for Resolume, ChamSys MagicQ, grandMA3\n[[wiki:Timeline#tcnet]]");
+		tcnet_btn.autoclose(true);
+		deck_pop = deck_btn.popup().content().layout(nanogui.layout_vertical());
+		deck_pop.fixed_width(330);
+		tcnet_pop = tcnet_btn.popup().content().layout(nanogui.layout_vertical());
+		tcnet_pop.fixed_width(330);
+
+		//Tempo and beats to lighting desks, LED controllers and Ableton Link (tempo_panel.shio): a row per target
+		area.label("Tempo and beat to").font_size(13).fixed_height(20);
+		tempo_mod = tc_load_tempo_panel(TC_TEMPO_PANEL_FILE);
+		if(tempo_mod) {
+			panel_class = tempo_mod.get("tempo_panel");
+			tempo = panel_class(area, 320);
+			tempo.on_change = [this](){
+				this.update_badge();
+			};
+		}
+		else
+			area.label("Needs a newer prolink module (tempo out)").font_size(13).fixed_height(20);
+
 		//VibeVJ as the master (#680 step 4)
-		pop.label("Send (VibeVJ as the master)").font_size(13).fixed_height(22);
-		out_box = pop.combobox().anchor_left(0).anchor_right(0).fixed_height(26)
+		area.label("MIDI clock and timecode (MTC) to").font_size(13).fixed_height(20);
+		out_box = area.combobox().anchor_left(0).anchor_right(0).fixed_height(26)
 			.tooltip("The MIDI output VibeVJ sends MIDI clock and / or MTC to, as the master of another program or device");
 		out_box.on_open([this](){
 			this.fill_outputs();
@@ -435,7 +468,7 @@ class timecode_chase
 			if(index >= 0 && index < this.outputs.size())
 				this.set_output(this.outputs[index], this.out_clock, this.out_mtc, this.out_rate);
 		});
-		row = pop.widget().anchor_left(0).anchor_right(0).fixed_height(26).layout(nanogui.layout_horizontal());
+		row = area.widget().anchor_left(0).anchor_right(0).fixed_height(26).layout(nanogui.layout_horizontal());
 		out_clock_btn = row.pushbutton("MIDI clock").fixed_width(110)
 			.tooltip("Sends MIDI clock (24 a beat, at the BPM), Start / Continue / Stop with Play and Stop, and the song position where the timeline is");
 		out_clock_btn.on_change([this](v){
@@ -451,21 +484,8 @@ class timecode_chase
 			if(index >= 0 && index < TC_RATES.size())
 				this.set_output(this.out_device, this.out_clock, this.out_mtc, TC_RATES[index]);
 		});
-		out_label = pop.label("").font_size(13).fixed_height(20);
+		out_label = area.label("").font_size(13).fixed_height(20);
 		out_rate_box.selected(tc_index(TC_RATES, out_rate));
-
-		//Tempo and beats to lighting desks and Ableton Link (tempo_panel.shio)
-		pop.label("Tempo to lighting desks and Ableton Link").font_size(13).fixed_height(22);
-		tempo_mod = tc_load_tempo_panel(TC_TEMPO_PANEL_FILE);
-		if(tempo_mod) {
-			panel_class = tempo_mod.get("tempo_panel");
-			tempo = panel_class(pop, 320);
-			tempo.on_change = [this](){
-				this.update_badge();
-			};
-		}
-		else
-			pop.label("Needs a newer prolink module (tempo out)").font_size(13).fixed_height(20);
 
 		deck_mod = tc_load_panel(TC_DECK_PANEL_FILE, "deck_timecode_panel");
 		if(deck_mod) {
@@ -482,6 +502,15 @@ class timecode_chase
 		fill_sources();
 		fill_outputs();
 		show_output();
+		part_box.selected(0);
+		show_part(0);
+	}
+
+	//0 = what the timeline follows, 1 = what it sends
+	show_part(index) {
+		follow_part.visible(index == 0);
+		send_part.visible(index == 1);
+		btn.popup().content().refresh_layout();
 	}
 
 	test_sender() {
@@ -647,8 +676,16 @@ class timecode_chase
 		if(tempo) {
 			//The desks get the tempo steadied while a measuring source sets it (CDJs, the audio analysis, MIDI clock)
 			measured = (on && source == "clock") || std.millis_steady() - timeline.bpm_measured_ms < TC_MEASURED_MS;
-			tempo.update([playing = timeline.play_btn.value() ? 1 : 0, bpm = math.max(1.0, timeline.bpm_ctrl.value()),
-				beat = timeline.cursor_pos.value(), exact = measured ? 0 : 1]);
+			state = [playing = timeline.play_btn.value() ? 1 : 0, bpm = math.max(1.0, timeline.bpm_ctrl.value()),
+				beat = timeline.cursor_pos.value(), exact = measured ? 0 : 1];
+			//For the LED controllers: phrase, cue, title and levels of the decks, else what the audio analysis hears
+			if(music_info && std.millis_steady() - music_info.at < TC_MUSIC_MS) {
+				state.levels = music_info.levels;
+				state.phrase = music_info.phrase;
+			}
+			tempo.update(state);
+			if(ticks % 120 == 0)
+				tempo.follow_music(tc_prolink_device());
 			tempo.tick();
 		}
 		if(!sending())
@@ -707,6 +744,20 @@ class timecode_chase
 
 	ltc_message(msg) {
 		ltc.message(msg);
+	}
+
+	//The audio analysis (AudioInputAnalysis.asset): the levels [low, mid, high] and whether the music is in a break. The
+	//LED controllers that run standalone get them with the tempo; "Drop" for TC_DROP_BEATS beats after a break
+	music_message(levels, is_break) {
+		cur = timeline.cursor_pos.value();
+		if(music_info && music_info.is_break && !is_break)
+			drop_beat = cur;
+		phrase = "";
+		if(is_break)
+			phrase = "Break";
+		else if(drop_beat >= 0.0 && cur >= drop_beat && cur < drop_beat + TC_DROP_BEATS)
+			phrase = "Drop";
+		music_info = [levels = levels, phrase = phrase, is_break = is_break ? true : false, at = std.millis_steady()];
 	}
 
 	//What the source says: [running, target (the beat the cursor goes to), locates, ...], None before anything came
@@ -913,12 +964,12 @@ class timecode_chase
 	register_queries(ai) {
 		ai.register("get_tempo_output", [], [this](args){
 			return this.tempo_json();
-		}, "Tempo to lighting desks and Ableton Link (the part of the TC popup under Tempo to lighting desks): available (this build has the tempo out of the prolink module), settings (per target link, osc, ma3, ma2, daslight, chamsys, os2l: on, ip, port, address / command, user, password; link: phase, start_stop), status (playing, bpm, sentBpm = the steadied tempo the desks get, beat, beats, targets = per target on, ok, text, sent; link; scan = the grandMA2 search), link (the Ableton Link session: running, peers, bpm, beat, phase, playing).", "read");
+		}, "Tempo and beat to lighting desks, LED controllers and Ableton Link (the TC popup, part Send): available (this build has the tempo out of the prolink module), settings (per target link, leds = LED controllers that run standalone and find VibeVJ by themselves, osc, ma3, ma2, daslight, chamsys, os2l: on, ip, port, address / command, user, password; link: phase, start_stop), status (playing, bpm, sentBpm = the steadied tempo the desks get, beat, beats, targets = per target on, ok, text, sent; link; scan = the grandMA2 search), link (the Ableton Link session: running, peers, bpm, beat, phase, playing).", "read");
 
 		ai.register("set_tempo_output", [
-			target = "enum(link,osc,ma3,ma2,daslight,chamsys,os2l): The target to set.",
+			target = "enum(link,leds,osc,ma3,ma2,daslight,chamsys,os2l): The target to set.",
 			on = "int(0,1): Send to it.",
-			ip = "string(): IPv4 address of the desk or program (not for link).",
+			ip = "string(): IPv4 address of the desk or program (not for link and leds).",
 			port = "int(1,65535): Its port (OSC UDP; grandMA2 and OS2L TCP).",
 			address = "string(): osc: the OSC address of the tempo; daslight / chamsys: the OSC addresses of the tap, separated by commas.",
 			command = "string(): ma3 / ma2: the command line, {bpm} = the tempo (ma2: whole numbers).",
@@ -935,10 +986,10 @@ class timecode_chase
 					fields[k] = v;
 			}
 			if(!this.tempo.set_target(std.string(args.target ?? ""), fields))
-				return [ok = false, error = "target must be link, osc, ma3, ma2, daslight, chamsys or os2l."];
+				return [ok = false, error = "target must be link, leds, osc, ma3, ma2, daslight, chamsys or os2l."];
 			this.update_badge();
 			return this.tempo_json();
-		}, "Sets a target of the tempo to lighting desks and Ableton Link (the timeline's tempo and beats; the values left out stay). The status comes every 100 ms: read it with get_tempo_output a moment later.");
+		}, "Sets a target of the tempo to lighting desks, LED controllers and Ableton Link (the timeline's tempo and beats; the values left out stay). The status comes every 100 ms: read it with get_tempo_output a moment later.");
 
 		ai.register("send_tempo_test", [
 			target = "enum(osc,ma3,ma2,daslight,chamsys,os2l): The target (it must be on).",
@@ -957,7 +1008,7 @@ class timecode_chase
 
 		ai.register("get_deck_timecode", [], [this](args){
 			return this.deck_timecode_json();
-		}, "Timecode from the decks and TCNet (the parts of the TC popup under Timecode from the decks and TCNet; not the timeline): available, settings (source onair / master / deck, deck, rate, latency_ms, hold, artnet = [on, ip, port], ltc = [on, device, level_db], mtc = [on, device], tcnet = [on, iface, name, layers, timecode]), status (valid, text, time, rate, running, held, deck, title, artist, offset, listed (own offset or the unlisted one), from, following (a DJ connection is there), artnet / ltc / mtc / tcnet: on, ok, text, sent; tcnet: node_id, receivers, masters), tracks (unlisted, current, entries = [title, artist, duration, offset, has_offset, seen, imported]).", "read");
+		}, "Timecode from the decks and TCNet (the TC popup, part Send; not the timeline): available, settings (source onair / master / deck, deck, rate, latency_ms, hold, artnet = [on, ip, port], ltc = [on, device, level_db], mtc = [on, device], tcnet = [on, iface, name, layers, timecode]), status (valid, text, time, rate, running, held, deck, title, artist, offset, listed (own offset or the unlisted one), from, following (a DJ connection is there), artnet / ltc / mtc / tcnet: on, ok, text, sent; tcnet: node_id, receivers, masters), tracks (unlisted, current, entries = [title, artist, duration, offset, has_offset, seen, imported]).", "read");
 
 		ai.register("set_deck_timecode", [
 			source = "enum(onair,master,deck): The deck that gives the timecode: on-air follow, the tempo master, or the deck below.",

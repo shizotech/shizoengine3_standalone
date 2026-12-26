@@ -340,7 +340,7 @@ NV12 / P010 / planar conversion shader is the same and nothing else changes for 
 
 | GL renders on | Decoder | Zero-copy path | Needs |
 |---|---|---|---|
-| Intel / AMD | VAAPI (on that GPU, fix 3) | `video_vaapi_gl.cpp`: `av_hwframe_map` to DRM PRIME, one EGL image per plane (`EGL_EXT_image_dma_buf_import`, with modifiers), `glEGLImageTargetTexture2DOES`; the frame is held until the next one | EGL contexts: `SHZ_GL_EGL=1` (opt-in for now, `screen.cpp`) |
+| Intel / AMD | VAAPI (on that GPU, fix 3) | `video_vaapi_gl.cpp`: `av_hwframe_map` to DRM PRIME, one EGL image per plane (`EGL_EXT_image_dma_buf_import`, with modifiers), `glEGLImageTargetTexture2DOES`; the frame is held until the next one | EGL contexts: the default (`SHZ_GL_EGL=0` selects native GLX on X11; Wayland has EGL only, `screen.cpp`) |
 | NVIDIA | cuda (NVDEC) | `video_cuda_gl.cpp`: plane textures registered with CUDA (`cuGraphicsGLRegisterImage`), one `cuMemcpy2D` per plane on the GPU; the surface goes back at once | nothing (GLX or EGL) |
 
 - EGL, `av_hwframe_map` and libcuda are looked up at run time (no new link dependency, no EGL / CUDA headers).
@@ -422,9 +422,7 @@ Same columns as the Windows "Decoder budget" in `docs/video.md` (render loop 144
 
 ### Open for zero-copy
 
-- EGL contexts are opt-in (`SHZ_GL_EGL=1`), so VAAPI zero-copy is off by default on Intel / AMD (#469). Making EGL the
-  default needs a wider test (other drivers, Wayland sessions, the NDI / Syphon-like texture sharing) than this
-  machine gives; the NVIDIA path needs no EGL and is on by default.
+- EGL contexts are the default on Linux (`SHZ_GL_EGL=0` selects the native context, GLX on X11; Wayland has EGL only; `SHZ_GL_EGL=1` forces EGL without fallback), so VAAPI zero-copy is on by default for Intel / AMD (#469). The wider test that the issue asks for (other drivers, Wayland sessions, the NDI / Syphon-like texture sharing) remains open; a default EGL window that cannot be created falls back to the native context. X11 child-screen sharing binds an EGL context as well as GLX; the child uses the root's stored pixel bits (color from the actual red bits; alpha / depth / stencil from the creation hints, including a fallback to 10-bit color and alpha 2). EGL swap interval is display-wide, so it stays 1 while any EGL screen on the display is fullscreen (also after a runtime `fill_monitor`), and a child of a windowed root sets it 0 only when no fullscreen EGL screen is on the display. On Windows the child draws with the root's WGL context, so its interval stays at the root's fullscreen value. The NVIDIA path needs no EGL.
 - AMD (radeonsi VAAPI) not tested here; same code path as Intel (#469).
 - The import guard (overload -> copy path) was not triggered in these runs: past the NVDEC limit the render loop
   stayed at 144 fps with zero-copy too.

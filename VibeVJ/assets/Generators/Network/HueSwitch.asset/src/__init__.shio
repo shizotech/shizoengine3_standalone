@@ -1,0 +1,484 @@
+//Philips Hue on / off: switches the lights of a Hue bridge (lamps, smart plugs, any light the Hue app shows) on and
+//off, each with a button that can be linked (a beat pulse, a cue, a MIDI pad). For lamps that only know on / off and
+//cannot be in an entertainment area (HueEntertainment needs colour lamps). Over the REST API of the bridge (CLIP v2,
+//the native package hue: modules/shzmodule_hue in the source repo), so it is slower than the Entertainment stream: the
+//bridge takes about 10 commands a second, a lamp switches about 0.1 to 0.3 s after its button.
+//
+//The pairing is the one of HueEntertainment (std.global("hue_pairings")): a bridge paired in one of them is paired in
+//the other. It is saved with the project (save_state).
+//The control IDs stay: "BRIDGE IP", "ALL", "ON" of the groups "light_<id of the light at the bridge>".
+
+import nanogui;
+import hue;
+
+using eigen;
+using nanogui;
+
+def set_status(text);
+def show_lights();
+def load_lights();
+def pick_bridge(index);
+def ask_config();
+def show_info();
+def recall_pairing();
+
+ROW = 28;
+SEND_GAP = 100;     //ms between two commands: the bridge takes about 10 light commands a second
+MAX_PENDING = 3;    //commands on their way at the same time
+DEVICE_TYPE = R"({"devicetype":"vibevj#vibevj","generateclientkey":true})";
+
+engine = None;
+active = true;
+
+bridge_id = "";
+bridge_name = "";
+app_key = "";
+client_key = "";
+last_ip = "";
+lights = [];    //the lights of the bridge: [[id, name]] in the order of the bridge
+found = [];
+
+managed discover_req = None;
+managed config_req = None;
+managed pair_req = None;
+managed lights_req = None;
+pending = [];       //light commands on their way: [[req, id, on]]
+pair_until = 0;
+last_status = "";
+last_send = 0;
+next_light = 0;     //round robin over the lights that wait
+last_error = "";
+syncing = false;
+all_last = -1.0;
+
+managed status = None;
+managed info = None;
+managed ip_text = None;
+managed bridge_combo = None;
+managed all_btn = None;
+managed light_area = None;
+rows = []; //[[id, name, btn, sent]]: sent = the state the bridge has (true / false), None = not known
+
+dispatcher(generator, cmd, value) {
+	if(cmd == "active")
+		active = value ? true : false;
+	return None;
+}
+
+theme_color(t, key, fallback) {
+	if(t && t.has(key)) {
+		c = t[key];
+		return vec4f(c.r, c.g, c.b, c.a);
+	}
+	return fallback;
+}
+
+set_status(text) {
+	if(text != last_status && status) {
+		last_status = text;
+		status.caption(text);
+	}
+}
+
+//The pairings of this session, by bridge id and by IP (the same as HueEntertainment)
+remember_pairing() {
+	if(!app_key)
+		return;
+	g = std.global("hue_pairings");
+	if(!g.get())
+		g.set(std.json());
+	p = g.get();
+	entry = [ip = ip_text.value(), id = bridge_id, name = bridge_name, key = app_key, clientkey = client_key];
+	if(bridge_id)
+		p["id:" + bridge_id] = entry;
+	p["ip:" + ip_text.value()] = entry;
+}
+
+recall_pairing() {
+	p = std.global("hue_pairings").get();
+	if(!p)
+		return false;
+	k = bridge_id ? "id:" + bridge_id : "ip:" + ip_text.value();
+	if(!p.has(k))
+		return false;
+	e = p[k];
+	app_key = e.key;
+	client_key = e.clientkey;
+	return true;
+}
+
+show_info() {
+	if(!info)
+		return;
+	text = bridge_name ? bridge_name : (ip_text.value() ? "Bridge " + ip_text.value() : "No bridge");
+	text += app_key ? " · paired" : " · not paired";
+	if(rows.size())
+		text += " · " + std.string(rows.size()) + " lights";
+	info.caption(text);
+}
+
+// =========================================================================
+// Bridge
+// =========================================================================
+
+find_bridges() {
+	discover_req = hue.discover(3000);
+	set_status("Looking for bridges…");
+}
+
+ask_config() {
+	if(ip_text.value())
+		config_req = hue.request("GET", ip_text.value(), "/api/0/config", "", "", 4000);
+}
+
+forget_bridge() {
+	bridge_id = "";
+	bridge_name = "";
+	app_key = "";
+	client_key = "";
+	for(r : rows)
+		r.sent = None;
+}
+
+pick_bridge(index) {
+	if(index < 0 || index >= found.size())
+		return;
+	b = found[index];
+	if(b.ip == ip_text.value())
+		return;
+	forget_bridge();
+	last_ip = b.ip;
+	ip_text.value(b.ip);
+	bridge_id = b.id;
+	bridge_name = b.name;
+	recall_pairing();
+	ask_config();
+	show_info();
+}
+
+start_pair() {
+	if(!ip_text.value()) {
+		set_status("Type the IP of the bridge or press Find");
+		return;
+	}
+	pair_until = std.millis_steady() + 30000;
+	pair_req = hue.request("POST", ip_text.value(), "/api", DEVICE_TYPE, "", 4000);
+	set_status("Press the round button on the bridge (30 s)…");
+}
+
+load_lights() {
+	if(app_key && ip_text.value())
+		lights_req = hue.request("GET", ip_text.value(), "/clip/v2/resource/light", "", app_key, 5000);
+}
+
+poll_requests() {
+	if(discover_req && discover_req.done()) {
+		list = std.json(discover_req.body());
+		std.free(discover_req);
+		discover_req = None;
+		found = [];
+		items = ["Bridges found…"];
+		if(list) {
+			for(b : list) {
+				found.push_back([ip = b.ip, id = b.id, name = b.name]);
+				items.push_back((b.name ? b.name : "Hue bridge") + " · " + b.ip);
+			}
+		}
+		syncing = true;
+		bridge_combo.items(items).selected(0);
+		syncing = false;
+		set_status(found.size() ? std.string(found.size()) + " bridge(s) found: pick one" : "No bridge found: type its IP (Hue app › Settings › Bridges)");
+		if(found.size() == 1) {
+			syncing = true;
+			bridge_combo.selected(1);
+			syncing = false;
+			pick_bridge(0);
+		}
+	}
+
+	if(config_req && config_req.done()) {
+		if(config_req.ok()) {
+			c = std.json(config_req.body());
+			if(c && c.has("bridgeid")) {
+				id = std.string(c.bridgeid).lowercase();
+				if(bridge_id && id != bridge_id) {
+					app_key = "";
+					client_key = "";
+				}
+				bridge_id = id;
+				bridge_name = c.has("name") ? c.name : "";
+				if(!app_key)
+					recall_pairing();
+				if(app_key && !lights_req)
+					load_lights();
+			}
+		}
+		else
+			set_status("No bridge on " + ip_text.value() + ": " + (config_req.error() ? config_req.error() : "HTTP " + std.string(config_req.status())));
+		std.free(config_req);
+		config_req = None;
+		show_info();
+	}
+
+	if(pair_req && pair_req.done()) {
+		r = pair_req.ok() ? std.json(pair_req.body()) : None;
+		err = pair_req.error();
+		std.free(pair_req);
+		pair_req = None;
+		if(r && r.size() && r[0].has("success")) {
+			app_key = r[0].success.username;
+			client_key = r[0].success.has("clientkey") ? r[0].success.clientkey : "";
+			remember_pairing();
+			set_status("Paired");
+			load_lights();
+		}
+		else if(r && r.size() && r[0].has("error") && std.int(r[0].error.type) == 101 && std.millis_steady() < pair_until)
+			pair_req = hue.request("POST", ip_text.value(), "/api", DEVICE_TYPE, "", 4000);
+		else if(r && r.size() && r[0].has("error"))
+			set_status("Pairing: " + r[0].error.description);
+		else
+			set_status("Pairing failed: " + (err ? err : "no answer"));
+		show_info();
+	}
+
+	if(lights_req && lights_req.done()) {
+		if(lights_req.ok()) {
+			j = std.json(lights_req.body());
+			bridge_state = std.json();
+			lights = [];
+			if(j && j.has("data")) {
+				for(l : j.data) {
+					name = l.has("metadata") && l.metadata.has("name") ? l.metadata.name : l.id;
+					lights.push_back([id = l.id, name = name]);
+					bridge_state[l.id] = l.has("on") && l.on.on ? 1 : 0;
+				}
+			}
+			show_lights();
+			//what the bridge has now: a new row shows it, a row with its button already set (a project) sends it
+			for(r : rows) {
+				if(bridge_state.has(r.id)) {
+					if(r.fresh) {
+						syncing = true;
+						r.btn.value(bridge_state[r.id]);
+						syncing = false;
+						r.fresh = false;
+					}
+					r.sent = bridge_state[r.id] ? true : false;
+				}
+			}
+			if(!lights.size())
+				set_status("The bridge has no lights");
+		}
+		else if(lights_req.status() == 403) {
+			set_status("The bridge does not know this pairing any more: press Pair");
+			app_key = "";
+			client_key = "";
+		}
+		else
+			set_status("Lights: " + (lights_req.error() ? lights_req.error() : "HTTP " + std.string(lights_req.status())));
+		std.free(lights_req);
+		lights_req = None;
+		show_info();
+	}
+}
+
+// =========================================================================
+// Lights
+// =========================================================================
+
+//A row per light of the bridge: the rows of lights that stay are kept (their links too)
+show_lights() {
+	keep = [];
+	for(l : lights)
+		keep.push_back(l.id);
+	for(i = rows.size() - 1; i >= 0; i--) {
+		if(!keep.has_value(rows[i].id)) {
+			std.free(rows[i].btn);
+			rows.erase(i);
+		}
+	}
+	for(l : lights) {
+		known = false;
+		for(r : rows) {
+			if(r.id == l.id) {
+				known = true;
+				if(r.name != l.name) {
+					r.name = l.name;
+					r.btn.caption(l.name);
+				}
+			}
+		}
+		if(known)
+			continue;
+		btn = light_area.controlbutton("ON", "light_" + l.id).caption(l.name).push(1).value(0)
+			.tooltip("Switches " + l.name + " on and off. [[link]] a beat pulse, a cue or a MIDI pad into it: on above 0.5\n[[wiki:Output-and-Devices#philips-hue-on-and-off]]");
+		rows.push_back([id = l.id, name = l.name, btn = btn, sent = None, fresh = true]);
+	}
+}
+
+//What a light should be now: its button, off while the blackout holds
+wanted(r) {
+	out_master = 1.0;
+	if(engine && engine.env.has("output_master") && !std.is_none(engine.env.output_master))
+		out_master = std.float(engine.env.output_master);
+	return out_master > 0.0 && r.btn.value() > 0.5;
+}
+
+//At most one command every SEND_GAP ms and MAX_PENDING on their way; the lights that wait take turns
+send_changes() {
+	for(i = pending.size() - 1; i >= 0; i--) {
+		p = pending[i];
+		if(!p.req.done())
+			continue;
+		if(!p.req.ok()) {
+			last_error = p.req.error() ? p.req.error() : "HTTP " + std.string(p.req.status());
+			for(r : rows) {
+				if(r.id == p.id)
+					r.sent = None; //sent again
+			}
+		}
+		else
+			last_error = "";
+		std.free(p.req);
+		pending.erase(i);
+	}
+	if(!active || !app_key || !ip_text.value() || !rows.size())
+		return;
+	if(pending.size() >= MAX_PENDING || std.millis_steady() - last_send < SEND_GAP)
+		return;
+	n = rows.size();
+	for(k = 0; k < n; k++) {
+		r = rows[(next_light + k) % n];
+		if(r.fresh)
+			continue; //not read from the bridge yet
+		on = wanted(r);
+		if(!std.is_none(r.sent) && r.sent == on)
+			continue;
+		body = on ? R"({"on":{"on":true},"dynamics":{"duration":0}})" : R"({"on":{"on":false},"dynamics":{"duration":0}})";
+		req = hue.request("PUT", ip_text.value(), "/clip/v2/resource/light/" + r.id, body, app_key, 3000);
+		pending.push_back([req = req, id = r.id, on = on]);
+		r.sent = on;
+		last_send = std.millis_steady();
+		next_light = (next_light + k + 1) % n;
+		return;
+	}
+}
+
+update(generator, tl_pos, pos_delta) {
+	poll_requests();
+
+	//All: a change of its button sets every light
+	if(all_btn.value() != all_last) {
+		if(all_last >= 0.0 && !syncing) {
+			for(r : rows)
+				r.btn.value(all_btn.value());
+		}
+		all_last = all_btn.value();
+	}
+
+	send_changes();
+
+	if(discover_req || pair_req || config_req || lights_req)
+		return;
+	if(!ip_text.value())
+		set_status("Find the bridge or type its IP");
+	else if(!app_key)
+		set_status("Press the button on the bridge, then Pair");
+	else if(last_error)
+		set_status("The bridge did not take a command: " + last_error + " · trying again");
+	else if(!active)
+		set_status("Off: the lights keep what they have");
+	else {
+		on = 0;
+		for(r : rows) {
+			if(r.sent == true)
+				on++;
+		}
+		set_status(std.string(on) + " of " + std.string(rows.size()) + " lights on");
+	}
+}
+
+on_free() {
+	for(p : pending)
+		std.free(p.req);
+	pending = [];
+}
+
+entry(generator, area) {
+	generator.window.fixed_size(vec2f(420, 480));
+	engine = std.global("engine");
+	t = area.theme().to_json();
+	text_2 = theme_color(t, "text_secondary_color", vec4f(155 / 255.0, 155 / 255.0, 160 / 255.0, 1.0));
+
+	top_area = area.vscroll().anchor(0).anchor_bottom(0);
+	area = top_area.content().layout(nanogui.layout_vertical());
+
+	status = area.label("Find the bridge or type its IP").fixed_height(24);
+	info = area.label("No bridge").text_color(text_2).fixed_height(20);
+
+	bridge = area.collapsable("Bridge").expanded(true).content().layout(nanogui.layout_vertical());
+	find_row = bridge.widget().fixed_height(ROW);
+	bridge_combo = find_row.combobox().items(["Bridges found…"]).anchor_left(0).anchor_right(100).anchor_top(0).anchor_bottom(0);
+	bridge_combo.tooltip("The Hue bridges Find found on the network (mDNS and the Hue discovery service)\n[[wiki:Output-and-Devices#philips-hue-on-and-off]]");
+	find_btn = find_row.button("Find").icon(nanogui.icon("search")).anchor_right(0).anchor_top(0).anchor_bottom(0).fixed_width(96);
+	find_btn.tooltip("Look for Hue bridges on the network (3 s)");
+	find_btn.on_click([]() { find_bridges(); });
+	bridge_combo.on_change([](v, text) {
+		if(!syncing)
+			pick_bridge(v - 1);
+	});
+	ip_text = bridge.controltext("BRIDGE IP").caption("Bridge IP").tooltip("The IP of the Hue bridge (Hue app › Settings › Bridges › i)").value("");
+	ip_text.callback([](v) {
+		if(v == last_ip)
+			return;
+		last_ip = v;
+		forget_bridge();
+		recall_pairing();
+		ask_config();
+		show_info();
+	});
+	pair_row = bridge.widget().fixed_height(ROW);
+	pair_btn = pair_row.button("Pair").icon(nanogui.icon("link")).anchor_left(0).anchor_right(0.5, "percent").anchor_top(0).anchor_bottom(0);
+	pair_btn.tooltip("Press the round button on top of the bridge, then Pair (it keeps asking for 30 s). A bridge paired in HueEntertainment is paired here too");
+	pair_btn.on_click([]() { start_pair(); });
+	reload_btn = pair_row.button("Reload lights").icon(nanogui.icon("sync")).anchor_left(0.5, "percent").anchor_right(0).anchor_top(0).anchor_bottom(0);
+	reload_btn.tooltip("Ask the bridge again for its lights (after a change in the Hue app)");
+	reload_btn.on_click([]() { load_lights(); });
+
+	lights_box = area.collapsable("Lights").expanded(true).content().layout(nanogui.layout_vertical());
+	all_btn = lights_box.controlbutton("ALL").caption("All").push(1).value(0)
+		.tooltip("Switches every light below on or off (each one can be switched by itself after it)");
+	light_area = lights_box.widget().layout(nanogui.layout_vertical());
+}
+
+save_state() {
+	values = std.json();
+	for(r : rows)
+		values[r.id] = r.btn.value();
+	return [ip = ip_text.value(), bridge_id = bridge_id, bridge_name = bridge_name, key = app_key, clientkey = client_key,
+		lights = lights, values = values];
+}
+
+load_state(state) {
+	last_ip = state.has("ip") ? state.ip : "";
+	if(last_ip && !ip_text.value())
+		ip_text.value(last_ip);
+	bridge_id = state.has("bridge_id") ? state.bridge_id : "";
+	bridge_name = state.has("bridge_name") ? state.bridge_name : "";
+	app_key = state.has("key") ? state.key : "";
+	client_key = state.has("clientkey") ? state.clientkey : "";
+	lights = state.has("lights") ? state.lights : [];
+	show_lights();
+	if(state.has("values")) {
+		for(r : rows) {
+			if(state.values.has(r.id)) {
+				r.btn.value(state.values[r.id]);
+				r.fresh = false; //the project says what the light should be
+			}
+		}
+	}
+	remember_pairing();
+	show_info();
+	if(app_key)
+		load_lights();
+}

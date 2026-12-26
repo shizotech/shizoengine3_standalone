@@ -1,0 +1,492 @@
+// ============================================================================
+// stage_device.shio — a device of the stage as one file: its model, its LEDs and its animations
+//
+// A device is an object of the stage with everything that belongs to it: what hangs on it, the groups of an LEDMapper
+// that hang on it (strips along the edges, planes, their address, colour order, brightness) and the picture that LEDMapper
+// maps: the clips of a Clipview, or one shader or video. Saved as a file it can be put on a stage again, on this
+// computer or another one, more than once.
+//
+//   <Name>.vibevj   a zip archive:
+//     device.json   [format "vibevj-device", version, id, name, saved_with, summary, objects, leds, files, left_out]
+//     picture.png   how it looks (for lists)
+//     files/<n>/…   the files it needs (models, shaders, pictures, videos), each in a folder of its own
+//
+//   objects    the objects of engine.stage, the device itself first (its parent is "")
+//   leds       one entry per LEDMapper: [state, node (its data and its controls), source: [path, state, node, is_grid]]
+//   files      [[path (as the entries above name it), inside ("files/3/Plasma.glsl"), folder (1: an asset folder), kind,
+//              content (names, sizes and hashes of its files: the same asset on another computer)], ...]
+//   left_out   [[path, why], ...]: what the file could not take along
+//   summary    [leds, strips, models, animations: [names]]
+//
+// No script goes into the file and none comes out of it: a device may come from somebody else. An asset with scripts
+// (.asset, a shader folder with .shio) is only named in left_out; on a computer that has it, it is found.
+//
+// Data only, no UI and no engine: stage_device_app.shio takes it from the running VibeVJ and puts it back. Test:
+// _testing/stage_device.shio. Needs stage.shio included before it.
+// ============================================================================
+
+STAGE_DEVICE_FORMAT = "vibevj-device";
+STAGE_DEVICE_VERSION = 1;
+STAGE_DEVICE_EXT = "vibevj";
+STAGE_DEVICE_JSON = "device.json";
+STAGE_DEVICE_PICTURE = "picture.png";
+STAGE_DEVICE_MAX = 300000000;         //bytes of all files together: more is left out (the largest ones first)
+STAGE_DEVICE_ZIP_SCRIPT = __DIR__ + "/stage_device_zip.shio";
+//Extension -> what it is. Nothing else goes into a device file or comes out of it
+STAGE_DEVICE_KINDS = ["3mf" = "model", stl = "model", obj = "model", step = "model", stp = "model", ply = "model", splat = "model", mtl = "model", stagemesh = "model",
+	glsl = "shader", frag = "shader", vert = "shader", json = "shader", md = "shader",
+	png = "image", jpg = "image", jpeg = "image", bmp = "image", tga = "image",
+	mp4 = "video", mov = "video", mkv = "video", avi = "video", webm = "video", gif = "video"];
+//An asset is a file or folder with one of these; the others only lie in a folder next to them
+STAGE_DEVICE_ALONE = ["mtl", "stagemesh", "json", "md", "vert"];
+STAGE_DEVICE_DIRS = [model = "assets/Stage", shader = "assets/Shaders", image = "assets/Textures", video = "assets/Videos"];
+
+def stage_device_paths(v, &out);
+def stage_device_zip(name, args);
+
+stage_device_ext(path) {
+	return fileio.file_ext(std.string(path)).lowercase();
+}
+
+//The object id and everything that hangs on it, itself first
+stage_device_objects(s, id) {
+	o = stage_find(s, id);
+	if(!o)
+		return [];
+	list = [o];
+	for(i = 0; i < list.size(); i++) {
+		for(c : stage_children(s, list[i].id))
+			list.push_back(c);
+	}
+	return list;
+}
+
+//The scenes of an LEDMapper with only the groups that hang on the objects (ids: id -> true), as a copy; [] without any
+stage_device_scenes(scenes, ids) {
+	out = [];
+	for(sc : scenes ?? []) {
+		groups = [];
+		for(g : sc.groups ?? []) {
+			if(g.place3d && g.place3d.on && g.place3d.hangs_on && ids.has(g.place3d.hangs_on)) {
+				c = g.copy();
+				c.target = ""; //(a lamp of the fixture setup of this project)
+				groups.push_back(c);
+			}
+		}
+		if(!groups.size())
+			continue;
+		scene = sc.copy();
+		scene.groups = groups;
+		out.push_back(scene);
+	}
+	return out;
+}
+
+//The state of a Clipview with only the clips in keep ("row:col" -> true); columns without a clip go. The layers and what
+//lies over all of it stay as they are
+stage_device_clips(state, keep) {
+	out = state.copy();
+	cols = [];
+	for(e : state.grid_states) {
+		if(e.row >= 0 && e.col >= 0 && keep.has(e.row + ":" + e.col) && !cols.has_value(e.col))
+			cols.push_back(e.col);
+	}
+	place = std.json(); //old column -> new one
+	n = 0;
+	for(c = 0; c < state.cols; c++) {
+		if(cols.has_value(c)) {
+			place["" + c] = n;
+			n++;
+		}
+	}
+	entries = [];
+	for(e : state.grid_states) {
+		if(e.row < 0 || e.col < 0) {
+			entries.push_back(e.copy());
+			continue;
+		}
+		if(!keep.has(e.row + ":" + e.col))
+			continue;
+		c = e.copy();
+		c.col = place["" + e.col];
+		entries.push_back(c);
+	}
+	out.grid_states = entries;
+	out.cols = math.max(1, n);
+	live = [];
+	for(r = 0; r < (state.live ?? []).size(); r++) {
+		c = std.int(state.live[r]);
+		live.push_back(c >= 0 && keep.has(r + ":" + c) ? place["" + c] : -1);
+	}
+	out.live = live;
+	names = [];
+	for(c = 0; c < (state.column_names ?? []).size(); c++) {
+		if(place.has("" + c))
+			names.push_back(state.column_names[c]);
+	}
+	out.column_names = names;
+	out.livemode = false;
+	return out;
+}
+
+//The controls of the clips that are not in keep out of the controls (node) of their Clipview
+stage_device_clip_nodes(&node, state, keep) {
+	for(e : state.grid_states) {
+		if(e.row < 0 || e.col < 0 || keep.has(e.row + ":" + e.col) || !std.is_json(node.subnodes ?? None))
+			continue;
+		for(k : [e.data.guid, e.data.guid + "_buttonpanel"]) {
+			if(node.subnodes.has(k))
+				node.subnodes.erase(k);
+		}
+	}
+}
+
+//Every text in v that names a file or an asset folder: out[text as it stands] = path with "/"
+stage_device_paths(v, &out) {
+	if(std.is_string(v)) {
+		if(v.size() < 5 || v.size() > 1000 || out.has(v) || v.contains("\n"))
+			return;
+		path = v.replace("\\", "/");
+		if(!path.contains("/") || path.starts("engine/") || path.contains("://"))
+			return;
+		ext = stage_device_ext(path);
+		if((!STAGE_DEVICE_KINDS.has(ext) && ext != "asset") || STAGE_DEVICE_ALONE.has_value(ext))
+			return;
+		out[v] = path;
+		return;
+	}
+	if(!std.is_json(v))
+		return;
+	for(e : v)
+		stage_device_paths(e, out);
+}
+
+//Another path for each text of map, in v itself
+stage_device_repath(&v, map) {
+	for(i = 0; i < v.size(); i++) {
+		if(std.is_string(v[i])) {
+			if(map.has(v[i]))
+				v[i] = map[v[i]];
+		}
+		else if(std.is_json(v[i]))
+			stage_device_repath(v[i], map);
+	}
+}
+
+//The files of an asset: [[name below its folder, path], ...], None when it holds something that does not go along
+stage_device_files(path) {
+	if(fileio.is_file(path)) {
+		out = [[fileio.file_name(path), path]];
+		ext = stage_device_ext(path);
+		more = ext == "obj" ? path.substr(0, path.size() - 4) + ".mtl" : (ext == "step" || ext == "stp" ? stage_step_mesh_path(path) : "");
+		if(more != "" && fileio.is_file(more))
+			out.push_back([fileio.file_name(more), more]);
+		return out;
+	}
+	out = [];
+	top = path.removesuffix("/");
+	for(f : fileio.files(top, true)) { //(names below top)
+		name = std.string(f).replace("\\", "/");
+		full = top + "/" + name;
+		if(name == "asset.json" || name.starts(".")) //(asset.json: the id of the asset of this computer)
+			continue;
+		if(!STAGE_DEVICE_KINDS.has(stage_device_ext(name)))
+			return None;
+		out.push_back([fileio.file_name(top) + "/" + name, full]);
+	}
+	return out;
+}
+
+stage_device_bytes(path) {
+	info = fileio.file_info(path);
+	return info["size"]; //(info.size would be the size() of the JSON)
+}
+
+//What an asset holds, the same text on every computer: its files, their sizes and hashes
+stage_device_content(files) {
+	lines = [];
+	for(f : files)
+		lines.push_back(f[0] + ":" + stage_device_bytes(f[1]) + ":" + fileio.hash(f[1]));
+	lines.sort();
+	text = "";
+	for(l : lines)
+		text += l + "\n";
+	return text;
+}
+
+//The device of the object id out of the stage s. leds: the entries of stage_device_app.shio, their state filtered.
+//[device, or None, error]
+stage_device_make(s, id, name, leds, saved_with = "") {
+	list = stage_device_objects(s, id);
+	if(!list.size())
+		return [device = None, error = "Pick the device on the stage first."];
+	objects = [];
+	models = 0;
+	for(o : list) {
+		c = o.copy();
+		c.folder = "";
+		c.sym_group = "";
+		c.sym_mode = "";
+		c.sym_index = 0;
+		if(c.has("device"))
+			c.erase("device");
+		if(o.id == id) {
+			c.parent = "";
+			c.name = name;
+			c.x = 0.0;
+			c.y = 0.0;
+		}
+		if(o.kind == "model")
+			models++;
+		objects.push_back(c);
+	}
+	strips = 0;
+	lights = 0;
+	animations = [];
+	for(e : leds) {
+		for(sc : e.state.fixture_scenes) {
+			for(g : sc.groups) {
+				strips += g.segments.size();
+				for(seg : g.segments)
+					lights += std.int(seg.width * seg.height);
+			}
+		}
+		for(a : e.animations ?? []) {
+			if(!animations.has_value(a))
+				animations.push_back(a);
+		}
+	}
+	known = (list[0].device ?? None) ? (list[0].device.id ?? "") : "";
+	dev = [format = STAGE_DEVICE_FORMAT, version = STAGE_DEVICE_VERSION, id = known ? known : std.random_hash(), name = name, saved_with = saved_with,
+		summary = [leds = lights, strips = strips, models = models, animations = animations], objects = objects, leds = leds, files = [], left_out = []];
+	return [device = dev, error = ""];
+}
+
+//Writes the device into the file path; picture: a .png, "" without one. dev gets its files and what was left out.
+//Slow for large files: call it from a thread. "" when written
+stage_device_write(dev, path, picture = "") {
+	found = std.json();
+	stage_device_paths([dev.objects, dev.leds], found);
+	todo = [];
+	dev.files = [];
+	dev.left_out = [];
+	for(text, p : found) {
+		if(p.starts("assets/Views/")) //(every VibeVJ has them)
+			continue;
+		if(!fileio.exists(p)) {
+			dev.left_out.push_back([path = p, why = "missing"]);
+			continue;
+		}
+		if(stage_device_ext(p) == "asset") {
+			dev.left_out.push_back([path = p, why = "script"]);
+			continue;
+		}
+		files = stage_device_files(p);
+		if(!files || !files.size()) {
+			dev.left_out.push_back([path = p, why = "script"]);
+			continue;
+		}
+		sum = 0;
+		for(f : files)
+			sum += stage_device_bytes(f[1]);
+		todo.push_back([path = text, file = p, files = files, bytes = sum, folder = fileio.is_file(p) ? 0 : 1]);
+	}
+	//The small ones first: when there is too much, the largest videos stay behind
+	todo.sort_by("bytes");
+	entries = [];
+	total = 0;
+	for(t : todo) {
+		if(total + t.bytes > STAGE_DEVICE_MAX) {
+			dev.left_out.push_back([path = t.file, why = "too big"]);
+			continue;
+		}
+		total += t.bytes;
+		n = "files/" + (dev.files.size() + 1) + "/";
+		for(f : t.files)
+			entries.push_back([n + f[0], f[1]]);
+		dev.files.push_back([path = t.path, inside = n + fileio.file_name(t.file.removesuffix("/")), folder = t.folder,
+			kind = STAGE_DEVICE_KINDS[stage_device_ext(t.file)], content = stage_device_content(t.files)]);
+	}
+	if(picture != "" && fileio.is_file(picture))
+		entries.push_back([STAGE_DEVICE_PICTURE, picture]);
+	texts = std.json();
+	texts[STAGE_DEVICE_JSON] = dev.compact_string();
+	return stage_device_zip("device_zip_write", [path, texts, entries]).error;
+}
+
+//Calls a function of stage_device_zip.shio: [result, error]
+stage_device_zip(name, args) {
+	mod = std.module();
+	res = [result = None, error = ""];
+	try {
+		mod.load_file(STAGE_DEVICE_ZIP_SCRIPT);
+		if(args.size() == 3)
+			res.result = mod.call(name, args[0], args[1], args[2]);
+		else
+			res.result = mod.call(name, args[0], args[1]);
+	}
+	catch(e) {
+		res.error = "" + e;
+	}
+	std.free(mod);
+	return res;
+}
+
+//Whether a name inside the archive is one to write to a disk: below files/<n>/, no way out of it, a known kind of file
+stage_device_name_ok(name) {
+	parts = std.string(name).split("/");
+	if(parts.size() < 3 || parts[0] != "files" || name.contains("\\") || name.contains(":"))
+		return false;
+	for(p : parts) {
+		if(p == "" || p.starts(".") || p.ends(" ") || p.ends("."))
+			return false;
+	}
+	return STAGE_DEVICE_KINDS.has(stage_device_ext(name));
+}
+
+//A device file: [device, names (what is in the archive), error]
+stage_device_read(path) {
+	name = fileio.file_name(path);
+	r = stage_device_zip("device_zip_open", [path, STAGE_DEVICE_JSON]);
+	if(r.error != "" || std.is_none(r.result.text))
+		return [device = None, names = [], error = name + " is no device of VibeVJ."];
+	dev = None;
+	try {
+		dev = std.json(r.result.text);
+	}
+	catch(e) {}
+	if(!std.is_json(dev) || (dev.format ?? "") != STAGE_DEVICE_FORMAT || !std.is_list(dev.objects ?? None) || !dev.objects.size())
+		return [device = None, names = [], error = name + " is no device of VibeVJ."];
+	if(std.int(dev.version ?? 0) > STAGE_DEVICE_VERSION)
+		return [device = None, names = [], error = name + " was saved with a newer VibeVJ. Update this one to load it."];
+	for(k : ["leds", "files", "left_out"]) {
+		if(!dev.has(k) || !std.is_list(dev[k]))
+			dev[k] = [];
+	}
+	dev.name = std.string(dev.name ?? "Device");
+	dev.id = std.string(dev.id ?? std.random_hash());
+	return [device = dev, names = r.result.names, error = ""];
+}
+
+//The files of the device onto this computer, and its paths changed to where they are. An asset that is here already under
+//its own path or in the folder of the device, with the same content, is taken; nothing is written over.
+//below: the folder in assets/Stage, assets/Shaders, ... ("L300/Cyberflower"). dirs: for tests. "" when fine
+stage_device_unpack(dev, path, names, below, dirs = None) {
+	dirs = dirs ?? STAGE_DEVICE_DIRS;
+	map = std.json();
+	pairs = [];
+	for(f : dev.files) {
+		at = std.string(f.inside ?? "");
+		if(!stage_device_name_ok(at) || !dirs.has(f.kind ?? ""))
+			return "The device names a file that cannot be used: " + at;
+		mine = std.string(f.path ?? "").replace("\\", "/");
+		if(mine.starts("assets/") && !mine.contains("..") && fileio.exists(mine)) {
+			have = stage_device_files(mine);
+			if(have && stage_device_content(have) == f.content) {
+				map[f.path] = mine;
+				continue;
+			}
+		}
+		base = fileio.file_name(at);
+		ext = "." + fileio.file_ext(base);
+		plain = base.substr(0, base.size() - ext.size());
+		dest = "";
+		here = false;
+		for(n = 1; n < 1000; n++) {
+			dest = dirs[f.kind] + "/" + below + "/" + plain + (n > 1 ? " " + n : "") + ext;
+			if(!fileio.exists(dest))
+				break;
+			have = stage_device_files(dest);
+			//(the hash holds the name of the asset: compared under the name it was saved with)
+			for(h : have ?? [])
+				h[0] = f.folder ? base + h[0].substr(h[0].find("/")) : (h[0].starts(fileio.pure_name(dest)) ? plain + h[0].substr(fileio.pure_name(dest).size()) : h[0]);
+			if(have && stage_device_content(have) == f.content) {
+				here = true;
+				break;
+			}
+		}
+		map[f.path] = dest;
+		if(here)
+			continue;
+		dir = at.substr(0, at.size() - base.size()); //"files/3/"
+		for(name : names) {
+			name = std.string(name);
+			if(!name.starts(dir) || name.ends("/"))
+				continue;
+			if(!stage_device_name_ok(name))
+				return "The device holds a file that cannot be used: " + name;
+			if(f.folder) {
+				if(name.starts(at + "/"))
+					pairs.push_back([name, dest + name.substr(at.size())]);
+			}
+			else {
+				//(what belongs to it is named like it: Frame.obj, Frame.mtl)
+				rest = name.substr(dir.size());
+				if(!rest.contains("/") && rest.starts(plain))
+					pairs.push_back([name, fileio.file_dir(dest) + "/" + fileio.pure_name(dest) + rest.substr(plain.size())]);
+			}
+		}
+	}
+	if(pairs.size()) {
+		r = stage_device_zip("device_zip_extract", [path, pairs]);
+		if(r.error != "")
+			return "The files of the device cannot be written: " + r.error;
+	}
+	stage_device_repath(dev.objects, map);
+	stage_device_repath(dev.leds, map);
+	return "";
+}
+
+//What is not on this computer of what the device could not take along: ["Name.asset", ...]
+stage_device_missing(dev) {
+	out = [];
+	for(l : dev.left_out) {
+		p = std.string(l.path ?? "");
+		if(p != "" && !(p.starts("assets/") && fileio.exists(p)))
+			out.push_back(fileio.file_name(p));
+	}
+	return out;
+}
+
+//The objects of the device onto the stage at x, y, with ids of their own: [object (the device), ids (old id -> new id)]
+stage_device_place(s, dev, x = 0.0, y = 0.0) {
+	ids = std.json();
+	first = None;
+	for(src : dev.objects)
+		ids[std.string(src.id)] = std.random_hash();
+	for(i = 0; i < dev.objects.size(); i++) {
+		c = dev.objects[i].copy();
+		c.id = ids[std.string(c.id)];
+		c.parent = i > 0 ? (ids[std.string(c.parent ?? "")] ?? "") : "";
+		c.folder = "";
+		stage_object_defaults(c);
+		if(i == 0) {
+			c.name = stage_free_name(s, dev.name);
+			c.x = x;
+			c.y = y;
+			c.device = [id = dev.id, name = dev.name];
+		}
+		s.objects.push_back(c);
+		if(i == 0)
+			first = s.objects[-1];
+	}
+	return [object = first, ids = ids];
+}
+
+//The scenes of an LED entry for the objects just placed (ids of stage_device_place): hung on them, the groups with ids of
+//their own and marked as groups of this device. A scene keeps its id: its master is a control named after it
+stage_device_rehang(scenes, ids, device_id) {
+	out = [];
+	for(sc : scenes) {
+		c = sc.copy();
+		for(g : c.groups) {
+			g.id = std.random_hash();
+			for(seg : g.segments)
+				seg.id = std.random_hash();
+			g.place3d.hangs_on = ids[g.place3d.hangs_on] ?? "";
+			g.device = device_id;
+		}
+		out.push_back(c);
+	}
+	return out;
+}

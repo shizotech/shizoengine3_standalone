@@ -64,7 +64,7 @@ On a Mac, install FFmpeg with Homebrew: `brew install ffmpeg`. VibeVJ finds it t
 | *Options* › *Convert format*, *Convert size* | What *Convert* makes: HAP (the default), HAP Alpha, HAP Q, ProRes or DNxHR, at the size of the file or scaled down to 2160p, 1080p, 720p or 480p. See [Converting](#converting). |
 | *Options* › *Convert result* | *Copy*: *Convert* makes a copy next to the file. *Replace*: the converted file takes the place of the file and the original goes to `_originals`, see [Replace the original](#replace-the-original). |
 | *Options* › *Convert to HAP* | Makes a copy of the file in that format and size next to it (`name_hap.mov`, `name_prores_720p.mov`, ...), which can play backwards; the button says what it makes (*Replace with HAP* with *Convert result* › *Replace*). The line under the controls shows how far it is; a second click cancels. Drag the copy in from *Assets* when it is ready. |
-| *VideoRouter* › *Enable Router* | Offers the clip under its name in the *Inputs* list of every shader and in the input lists of LEDMapper and MapLab. |
+| *VideoRouter* › *Enable Router* | Offers the clip under a name of its own in the *Inputs* list of every shader and in the input lists of LEDMapper and MapLab. A video in a Patchview or an area is in these lists without it, by its name; a clip inside a Clipview only with it. |
 | *VideoRouter* › *VideoRouterName* | That name. The file name at the start. |
 
 - *Loop points*, *Cues*, *Jog settings*, *Options* and *VideoRouter* are closed at the start: click their title to open them.

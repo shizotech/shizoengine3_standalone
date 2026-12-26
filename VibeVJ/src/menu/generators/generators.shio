@@ -34,6 +34,7 @@ class generators
 
 	//Undo / redo (#350). The layout is the first thing in it: every step keeps the layout before and after
 	managed undo_history = None;
+	managed load_cover = None; //over the views while a project loads (cover_load)
 	recording = false;    //a layout step is running: steps inside it belong to it
 	tab_drag_before = None; //the layout when a view tab was pressed: dragged along the bar it is a step (#350)
 	graves = [];          //uid -> [path=, guid=, state=, node=]: views a step took away, kept to make them again
@@ -317,6 +318,20 @@ class generators
 		engine.env.layout_step = [this](name, action){
 			this.layout_step(name, action);
 		};
+		//A new view tab in front, its empty area (a device of the stage, engine/stage/stage_device_app.shio)
+		engine.env.add_view_tab = [this](name){
+			return this.add_workspace(name, "", true, false).view;
+		};
+		//Something to lose: a view in a tab or a step to undo or redo (engine.project_has_content)
+		engine.env.layout_has_content = [this](){
+			if(this.undo_history.can_undo() || this.undo_history.can_redo())
+				return true;
+			for(i = 0; i < this.workspaces.size(); i++) {
+				if(this.workspaces[i].view.item)
+					return true;
+			}
+			return false;
+		};
 		engine.env.bury_views = [this](area){
 			this.bury_views(area);
 		};
@@ -344,6 +359,18 @@ class generators
 			if(key != "" && this.undo_history.extend(key, redo_fn))
 				return;
 			this.undo_history.push(name, undo_fn, redo_fn, key);
+		};
+		//A value that a menu sets for the user (rename a clip): a step like the one of turning the control itself
+		engine.env.value_step = [this, engine](name, ctrl, value){
+			old = ctrl.value();
+			ctrl.value(value);
+			if(!this.undo_history || this.undo_history.busy || this.recording || engine.load_in_progress)
+				return;
+			path = ctrl.path();
+			ctx = engine.ctx;
+			this.undo_history.push(name,
+				[ctx, path, old](){ value_steps_set(ctx, path, old); },
+				[ctx, path, value](){ value_steps_set(ctx, path, value); });
 		};
 		//Clips added, moved, copied, stacked or removed in a Clipview (#350): the cells before and after
 		engine.env.clip_step = [this, engine](name, changes){
@@ -377,7 +404,7 @@ class generators
 		node = main ? tab.matrixnode("generator_view").anchor(0) : tab.matrixnode("", guid).anchor(0);
 		view = singleview(node);
 		//The root of the layout of the screen: only areas below it are split (singleview.can_split)
-		view.workspace = true;
+		view.make_workspace();
 		view.refresh_chrome();
 
 		ws = [tab=tab, node=node, view=view, main=main];
@@ -1178,12 +1205,13 @@ class generators
 		if(key == 256 && eng.env.cancel_midi_learn_gesture && eng.env.cancel_midi_learn_gesture(false))
 			return true;
 		//Esc closes a tool window (Settings, Help): the one that has the focus, else the one in front (#376: right
-		//after F1 or the ? button the window does not have the focus yet)
+		//after F1 or the ? button the window does not have the focus yet). var: a plain `tools = ...` here replaced the
+		//member tools, the Tools button of the bar, and freed it at the first Esc
 		if(key == 256 && eng.env.toolwindows) {
-			tools = eng.env.toolwindows;
-			for(i = 0; i < tools.size(); i++) {
-				if(tools[i].visible() && tools[i].window.focused()) {
-					tools[i].hide();
+			var tool_windows = eng.env.toolwindows;
+			for(i = 0; i < tool_windows.size(); i++) {
+				if(tool_windows[i].visible() && tool_windows[i].window.focused()) {
+					tool_windows[i].hide();
 					return true;
 				}
 			}
@@ -1235,6 +1263,11 @@ class generators
 			return true;
 		}
 
+		//An editor inside a view (the picture of an LEDMapper) with the focus and a Ctrl+D of its own gets it: the key
+		//duplicated the whole view instead of the segment picked there
+		if(letter == "d" && mods == 2 && editor_focused())
+			return false;
+
 		//The others are for the areas of a view tab, a code tab keeps its keys
 		ws = from_ws ? from_ws : current_workspace();
 		if(!ws)
@@ -1269,6 +1302,23 @@ class generators
 		//The widget that had the focus can be gone with the area: the views keep the focus for the next key
 		views_window.focus(true);
 		return true;
+	}
+
+	//True while an editor in a view that duplicates with Ctrl+D has the focus: env.editors_with_duplicate, one function
+	//per editor that says so ([registry id of its generator -> function])
+	editor_focused() {
+		list = eng.env.editors_with_duplicate ??? None;
+		if(!list)
+			return false;
+		for(i = 0; i < list.size(); i++) {
+			f = list[i];
+			try {
+				if(f())
+					return true;
+			}
+			catch(e) {}
+		}
+		return false;
 	}
 
 	//Ctrl+C / Ctrl+V of generators (#348), when nothing that has the focus used the key (a text field keeps its own).
@@ -1649,8 +1699,8 @@ class generators
 			return;
 
 		if(ws.view.item) {
-			accept = eng.screen.modal_yes_no("Delete the tab \"" + subviews.tab_name(index) + "\" and the views in it?", "Delete tab?");
-			if(accept != "yes")
+			accept = eng.ask(["Delete", "Cancel"], "Delete the tab \"" + subviews.tab_name(index) + "\" and the views in it?", "Delete tab");
+			if(accept != "Delete")
 				return;
 		}
 
@@ -1984,9 +2034,10 @@ class generators
 				ws.window.focus_window();
 		});
 		box.label("").fixed_height(6);
-		back_btn = box.button("Back into the tab").icon(nanogui.icon("window_restore")).alignment("left").fixed_height(30)
+		//var: back_btn is the member of the Back button of the bar (cable view); a plain assignment replaced it
+		var into_btn = box.button("Back into the tab").icon(nanogui.icon("window_restore")).alignment("left").fixed_height(30)
 			.tooltip("Closes the window: its views come back into this tab, as they are.\n[[wiki:The-Screen#view-windows]]");
-		back_btn.on_click([this, ws](){
+		into_btn.on_click([this, ws](){
 			this.back_from_window(ws);
 		});
 		return note;
@@ -2156,6 +2207,24 @@ class generators
 		return states;
 	}
 
+	//While a project loads (engine.load_project, new_project) the views are covered and no area shows its picker: half built
+	//views, the start screen and pickers flashed up between the steps of the load (2026-12-25)
+	cover_load(on) {
+		if(on) {
+			if(!load_cover) {
+				eng.env.layout_building = (eng.env.layout_building ?? 0) + 1;
+				load_cover = window.widget_solid().background_color(vec4f(0.043, 0.043, 0.047, 1.0)).anchor(0).anchor_top(subviews.header_height()).overlay(true);
+			}
+			return;
+		}
+		if(!load_cover)
+			return;
+		eng.env.layout_building = math.max((eng.env.layout_building ?? 0) - 1, 0);
+		for(i = 0; i < workspaces.size(); i++)
+			workspaces[i].view.refresh_tree();
+		load_cover = None;
+	}
+
 	load_state(states) {
 		//Another project: its history starts empty
 		if(undo_history)
@@ -2245,7 +2314,7 @@ class generators
 		//overlay: the tab bar fills the window and moves on top of its siblings once it gets the focus (any click into
 		//the views), so without it the buttons end up under it
 
-		close_btn = window.button("").icon(nanogui.icon("times")).tooltip("Save the [[project]] and close VibeVJ").danger("hover")
+		close_btn = window.button("").icon(nanogui.icon("times")).tooltip("Close VibeVJ. Asks first when the [[project]] has changes that are not saved").danger("hover")
 			.anchor_top(btn_top).anchor_right(4).fixed_width(btn_size).fixed_height(btn_size).overlay(true);
 		close_btn.on_click([engine](){
 			if(nanogui.show_mode())

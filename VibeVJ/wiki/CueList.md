@@ -15,8 +15,8 @@ few big buttons. Under its surface it is a [Clipview](Clipview.md): a cue is a c
 A new CueList has no list yet. In its place it shows one empty column, *New list*, with the hint where the cues go.
 
 - **A new list:** drag an asset (a shader, a generator, a picture, a [video](Video.md)) from the *Assets* tab onto
-  the empty column or the empty part of the CueList. It becomes the first cue of a new list; the empty column goes
-  away. When the last cue of the last list is removed, it comes back.
+  the empty column or the empty part of the CueList. It becomes the first cue of a new list. With lists in the view, the
+  column *New list* shows only while you drag, behind the last list.
 - **One more cue:** drag an asset onto a list. The cue is added at its end.
 - **Generators of a Patchview:** Alt + drag them onto the CueList like an asset. They move into the cue (Ctrl when
   you let go: copies of them). See [Select and move generators](Generators.md#select-and-move-generators).
@@ -44,7 +44,7 @@ From top to bottom:
 | The cues | One button per cue, with the name of its clip. Click one to start it. The cue that is live, fading in or waiting is highlighted. Clicking the live cue again does not stop it. |
 | Small arrows beside a cue | Move the cue one place up or down ([Change the order](#change-the-order)). Hidden while *Live* is on. |
 | × beside a cue | Tooltip *Remove this cue*. Deletes the cue with its clip. Hidden while *Live* is on. |
-| Chevron up, chevron down | Tooltips *Previous cue*, *Next cue*. They go round at the ends. With no cue live they do nothing. |
+| Chevron up, chevron down | Tooltips *Previous cue*, *Next cue*. They go round at the ends. With no cue live, *Next cue* starts the first one and *Previous cue* the last one, so a list plays through with one button (or one MIDI pad). |
 | *Random* | Starts any cue of the list. |
 | *Stop* | Stops the layer and turns its autoplay off. |
 

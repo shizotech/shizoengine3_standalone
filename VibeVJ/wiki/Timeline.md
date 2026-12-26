@@ -20,7 +20,7 @@ From left to right:
 | Blackout | *Blackout (Ctrl+B)* | All outputs to black at once, again: back with a fade. See [Blackout](Output-and-Devices.md#blackout). Has a notch for MIDI. |
 | *Play* | *Play or pause the timeline (Space)* | Runs the timeline. Green while playing. Click again to pause. Key: Space. |
 | *Stop* | *Stop and go back to the start (Shift+Space)* | Stops and goes back to the start (Bar 1.1.00). Key: Shift + Space. |
-| *Follow* | *Follow the playhead* | While it is on, the timeline pages along with the playhead: when the playhead reaches the right edge (or jumps out of view), the view moves so the playhead is at the left again. Dragging the ruler still moves the view by hand. |
+| *Follow* | *Follow the playhead* | On from the start. While it is on, the timeline pages along with the playhead: when the playhead reaches the right edge (or jumps out of view), the view moves so the playhead is at the left again. Drag the ruler or zoom away and the view stays where you look until the playhead is in it again; *Play* and *Stop* bring it back at once. A project saved with *Follow* off opens with it off. |
 | *Loop* (circling arrows) | *Loop* | While it is on and the timeline plays, the playhead jumps from the end of the loop range back to its start. Green while on. See [Loop](#loop). |
 | *TC* | *Timecode and clock* | The timeline follows MIDI Time Code, MIDI clock or LTC, or sends MIDI clock and MTC to another program: *Chase*, the source, the input, the offset and the output are in its popup. A bubble shows while it chases (*on*) or sends (*out*). See [Timecode](#timecode). |
 | *BPM* | | The tempo. 150 at the start. |
@@ -126,7 +126,8 @@ There is always one empty lane at the bottom: drop onto it and a new lane comes 
   entry are steps of the undo history: Ctrl + Z brings a removed entry back with its settings (and the clip, when it
   was the last one). Above the list, *Timeline clip* has its [fades](#fades). Drag the left edge of the panel to make
   it wider; × in its head closes it.
-- When the panel opens or closes, the beats keep their width: the clips do not jump.
+- When the panel opens or closes, the beats keep their width: the clips do not jump. Only when the panel would cover the
+  beginning of the clip you dropped, the timeline scrolls until you see it.
 - Clips are saved with the project. In [show mode](#show-mode) clips cannot be moved, resized, deleted or dropped.
 
 ### Lanes
@@ -308,6 +309,7 @@ The song button sits above the lane heads, right of *Out*: it shows the song tha
 | *Loops* | The [loops](#loops): timelines of their own that turn along the main timeline. |
 | *Patch* | An area for [generator windows](The-Screen.md#generator-windows) that belong to the timeline. |
 
+- A click on one of the three opens the timeline when it is collapsed.
 - The generators in the *Patch* area are saved with the project.
 - Windows there snap to a grid of 16 px when you move or resize them, as in a Patchview: see
   [Zoom and the grid of a Patchview](The-Screen.md#zoom-and-the-grid-of-a-patchview).
@@ -373,7 +375,7 @@ envelopes of a lane: everything of [Clips and lanes](#clips-and-lanes) works her
 
 ## Timecode
 
-![The popup of TC: Chase on, the source MIDI clock from the test clock, the clock that comes in (99.7 BPM, running), and the output below it](media/timeline-timecode.png)
+![The popup of TC, part Follow: Chase on, the source MIDI clock from the test clock, the clock that comes in (99.9 BPM, running)](media/timeline-timecode.png)
 
 For a show that runs to a fixed time or to the tempo of another program, the timeline can follow a master: a DAW, a
 show controller or a lighting desk. The playhead then goes where the master is, starts and stops with it, and jumps
@@ -423,7 +425,7 @@ when it jumps. The other way round, VibeVJ can be the master and send MIDI clock
 
 ### Send: VibeVJ as the master
 
-Under *Send* in the popup of *TC*: choose a MIDI output and turn on *MIDI clock*, *MTC* or both. Another program or
+The popup of *TC* has two parts: *Follow* (above) and *Send*. Under *Send*, at the bottom: choose a MIDI output and turn on *MIDI clock*, *MTC* or both. Another program or
 device then follows the timeline of VibeVJ.
 
 - *MIDI clock*: 24 clocks a beat at the *BPM*, also while the timeline stands (the receiver keeps the tempo). *Play*
@@ -438,18 +440,21 @@ device then follows the timeline of VibeVJ.
 
 ### Tempo to lighting desks and Ableton Link
 
-Under *Tempo to lighting desks and Ableton Link* in the popup of *TC*: the tempo and the beats of the timeline go to a
-lighting desk or another program, while the timeline plays and also while it follows the CDJs
-([ProlinkBridge](Output-and-Devices.md#prolink-cdjs)) or the audio analysis. Pick a target in the list, turn it on with
-*Send*, fill in its address; several targets can send at once ("· on" after their names). The line below says what
-goes out ("Sends 128.0 BPM to grandMA2 192.168.1.20 · logged in") or what is wrong.
+![The popup of TC, part Send: the tempo goes to an OSC address, a grandMA2 and OS2L](media/timeline-tempo.png)
+
+*TC* › *Send* › *Tempo and beat to*: the tempo and the beats of the timeline go to a lighting desk, LED controllers or
+another program, while the timeline plays and also while it follows the CDJs
+([ProlinkBridge](Output-and-Devices.md#prolink-cdjs)) or the audio analysis. Every target has a row: its name switches it on (green), the text next to it says what goes out ("Sends
+128.0 BPM to grandMA2 192.168.1.20 · logged in") or what is wrong, the arrow opens its address and settings. Several
+targets can send at once.
 
 | Target | What goes out |
 |---|---|
 | *Ableton Link* | VibeVJ leads the Link session: its tempo and, with *Bar*, its bar phase; *Start/Stop* sends Play and Stop |
+| *LED controllers* | tempo, beat, bar, phrase, cue and levels to [LED controllers that run without VibeVJ](#led-controllers-on-their-own) |
 | *OSC tempo* | the tempo as a float to an OSC address (QLC+, any OSC receiver) |
-| *grandMA3 / onPC* | a command line over OSC (`/cmd`), default `Master 3.1 At BPM {bpm}` |
-| *grandMA2 / onPC* | a command line over Telnet with login, default `SpecialMaster 3.16 At {bpm}` (whole numbers) |
+| *grandMA3* (also onPC) | a command line over OSC (`/cmd`), default `Master 3.1 At BPM {bpm}` |
+| *grandMA2* (also onPC) | a command line over Telnet with login, default `SpecialMaster 3.16 At {bpm}` (whole numbers) |
 | *Daslight* | a tap on every beat (OSC, 255 then 0) |
 | *ChamSys MagicQ* | a tap on every beat (OSC without a value) |
 | *OS2L* | a beat message on every beat (the protocol of VirtualDJ; the Wolfmix software WTOOLS) |
@@ -458,18 +463,31 @@ goes out ("Sends 128.0 BPM to grandMA2 192.168.1.20 · logged in") or what is wr
 - The desks get the tempo to a tenth and steadied: the jitter of the players (137.9 / 138.0 / 137.9 ...) does not reach
   them, a real change (a pitch fader, a new track) goes out within half a second. A typed tempo goes out at once.
   Ableton Link and the beats get the exact tempo.
-- *Send test* sends the tempo once (120 BPM when there is none) or eight beats at 120 BPM, to check the mapping on the
+- *Test* (behind the arrow) sends the tempo once (120 BPM when there is none) or eight beats at 120 BPM, to check the mapping on the
   desk.
 - Ableton Link with *Bar*: when the beat of the session drifts a few milliseconds from the deck, VibeVJ nudges the
   tempo of the session a little (at most 2 %, over two seconds) until it is back on the beat, so the programs that
   follow it hear no jump. Only when it is more than 0.4 beat off does it jump.
 - The settings are saved with the project. Setting up each desk: [Lighting desk](Lighting-Desk.md#tempo-to-lighting-desks).
 
+#### LED controllers on their own
+
+LED controllers with the ShizoScript firmware can play a show without VibeVJ (standalone). To play in time they look for
+a DJ program in the network by themselves: the DJ Watch box, the DJ Watch program, or VibeVJ with *LED controllers* on.
+There is nothing to fill in; the arrow of the row lists the controllers that listen.
+
+- They get the tempo, the beat and the place in the bar 20 times a second, the phrase (Intro, Break, Drop ...), the beats
+  to the next phrase and cue, and the levels of bass, mids and highs.
+- With a [ProlinkBridge or ProlinkDecks generator](Output-and-Devices.md#prolink-cdjs) phrase, cue and levels come from the
+  decks. Without one the levels come from the [audio analysis](Audio.md), and *Break* / *Drop* from what it hears.
+- A controller stays with the program it found first until that one is gone for two seconds.
+- It is off at the start in VibeVJ and on in DJ Watch, so that with both running the controllers follow the decks.
+
 ### Timecode from the decks
 
-![The popup Decks to timecode next to the popup of TC: deck 1 gives 01:00:08:06 (its track starts at 01:00:00:00), Art-Net on, the track offsets below](media/timeline-deck-timecode.png)
+![The popup Decks to timecode next to the popup of TC: deck 1 gives 01:00:09:21 (its track starts at 01:00:00:00), Art-Net on, the track offsets below](media/timeline-deck-timecode.png)
 
-*Decks to timecode* at the top of the popup of *TC* makes SMPTE timecode from the CDJs (or Denon players) of a
+*TC* › *Send* › *Decks to timecode* makes SMPTE timecode from the CDJs (or Denon players) of a
 [ProlinkBridge or ProlinkDecks generator](Output-and-Devices.md#prolink-cdjs), for a light or video show programmed on
 a timecode per track (grandMA, ChamSys, Resolume, a media server). It has nothing to do with the timeline: it goes on
 while the timeline stands.
@@ -479,7 +497,7 @@ hour (01:00:00:00, 02:00:00:00, ...) and program its show on that hour: when the
 from any point, the desk gets the right time.
 
 1. Add a *ProlinkBridge* (or *ProlinkDecks*) generator and connect it to the DJ gear.
-2. Click *TC*, then *Decks to timecode*. Choose the deck: *On air (follow)*, *Tempo master* or a fixed deck, and the
+2. Click *TC*, *Send*, then *Decks to timecode*. Choose the deck: *On air (follow)*, *Tempo master* or a fixed deck, and the
    frame rate.
 3. Turn on the outputs you need and fill in their address:
    - *Art-Net*: the IP address of the desk, or a broadcast (2.255.255.255); port 6454.
@@ -503,11 +521,11 @@ from any point, the desk gets the right time.
 - *Latency (ms)*: + sends the timecode earlier, for light or video that comes late.
 - The line under each output says what goes out ("Sends 01:00:08:05 (25) to 2.255.255.255:6454 · 239 packets").
 - The settings and the track offsets are saved with the project. [DJ Watch](Output-and-Devices.md#prolink-cdjs) has
-  the same in its tab *Timecode*.
+  the same in its tab *Outputs*.
 
 ### TCNet
 
-*TCNet* at the top of the popup of *TC*: VibeVJ is the TCNet master node, as ShowKontrol or the PRO DJ LINK Bridge are.
+*TC* › *Send* › *TCNet*: VibeVJ is the TCNet master node, as ShowKontrol or the PRO DJ LINK Bridge are.
 The decks go out as layers 1 to 4 (up to 8) with their position, play state, tempo, beat, on air, track names, beat
 grid and waveform. Resolume (clips that follow a layer by the track name), ChamSys MagicQ and grandMA3 take them.
 *On air* of a layer is the channel fader when the mixer sends [mixer data](Output-and-Devices.md#mixer-data) (Resolume

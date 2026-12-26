@@ -9,14 +9,18 @@
 //  undo history: engine.env.on_user_value in src/menu/value_steps.shio). Rename, order, remove. Saved with the project
 //  (web_remote.json). Not in show mode. "Phones can edit the pages": the edit mode of the phone.
 //- Window, page Preview: the live preview (off by default), its frames a second, size and quality, what it costs.
+//- Window, page Scan: the scan of the venue with a phone (engine/stage/stage_scan.shio): "Phones can send scans", the
+//  QR code of the page /scan, the scan tools (installed after a question), the scans with their progress, Build again,
+//  Stop. Stage > Add > Scan with a phone opens it (show_scan()).
 //- AI agents: live_path "web_remote" (get_web_remote, add_web_remote_control, set_web_remote_control,
 //  remove_web_remote_control, add_web_remote_page, rename_web_remote_page, remove_web_remote_page,
-//  set_web_remote_preview).
+//  set_web_remote_preview, set_web_remote_scan; the scans themselves: live_path "stage", list_stage_scans ...).
 //The server itself: engine/webremote/webremote.shio; its tick() (the hidden shaders of the preview) runs in
 //on_frame_finished of __init__.shio through engine.env.web_remote.
 
 WEB_REMOTE_QR_SIZE = 240;
 WEB_REMOTE_ROW_H = 30;
+WEB_REMOTE_SCAN_ROWS = 8;  //scans the page Scan lists (the newest)
 WEB_REMOTE_KIND_NAMES = [fader = "Fader", hfader = "Fader (across)", button = "Button", choice = "Choice", xy = "XY pad", number = "Number"];
 
 class web_remote_ai_target {
@@ -51,6 +55,10 @@ class webremote_menu
 	win_url = None;
 	win_pin = None;
 	devices_label = None;
+	announce_btn = None;
+	announce_box = None;
+	announce_label = None;
+	announce_problem = "";
 	pick_btn = None;
 	page_select = None;
 	page_name_box = None;
@@ -62,6 +70,19 @@ class webremote_menu
 	preview_width_select = None;
 	preview_quality_box = None;
 	preview_label = None;
+
+	//the page Scan
+	scan_page = -1;        //its index in the window
+	scan_btn = None;
+	scan_qr_view = None;
+	scan_qr_text = "";
+	scan_qr_quads = [];
+	scan_url_label = None;
+	scan_tools_label = None;
+	scan_install_btn = None;
+	scan_rows = [];        //[[row, label, build, stop, id]]
+	scan_empty = None;
+	scan_refreshed = 0;
 
 	picking = false;
 	dirty = true;      //the server changed something: the labels are refreshed on the next draw (render thread)
@@ -77,6 +98,12 @@ class webremote_menu
 		};
 		//the hidden shaders of the live preview are made and freed on the render thread (__init__.shio)
 		engine.env.web_remote = remote;
+		//the page /scan of the phones: the scans of the venue (engine/stage/stage_scan.shio)
+		remote.scans = stage_scan_api();
+		//Stage > Add > Scan with a phone (engine/menus/stage/stage_editor.shio, a module of its own) shows the page Scan
+		std.global("stage_scan_window").set([this]() {
+			this.show_scan();
+		});
 		build_section(parent);
 		build_window();
 
@@ -99,9 +126,13 @@ class webremote_menu
 
 		if(remote.config.autostart)
 			start();
+		//(what a phone is told about the scan tools is what was found on disk: asked once here when scans are on)
+		if(remote.config.scan)
+			check_scan_tools();
 	}
 
 	__deinit__() {
+		std.global("stage_scan_window").set(None);
 		if(engine && engine.env.web_remote == remote)
 			engine.env.web_remote = None;
 		if(remote) {
@@ -218,6 +249,12 @@ class webremote_menu
 		dirty = true;
 	}
 
+	set_announce(on) {
+		announce_problem = remote.set_announce(on ? 1 : 0, announce_box.value());
+		dirty = true;
+		return announce_problem;
+	}
+
 	refresh() {
 		if(remote.running) {
 			n = remote.stream_count();
@@ -240,6 +277,8 @@ class webremote_menu
 				devices += d.name + " (" + d["paired"] + ")   ";
 			devices_label.caption(devices != "" ? "Paired: " + devices : "No phone paired yet.");
 			set_qr(remote.running ? remote.pair_url() : "");
+			announce_btn.pushed(remote.config.announce ? true : false);
+			announce_label.caption(announce_problem != "" ? announce_problem : (remote.config.announce ? remote.announcer.status : ""));
 		}
 		if(list_dirty || shown_rev != remote.controls_revision)
 			build_list();
@@ -261,6 +300,8 @@ class webremote_menu
 		pairing = tool.add_page("Pairing", "th");
 		page = tool.add_page("Pages", "list_ol");
 		preview = tool.add_page("Preview", "desktop");
+		scan_page = tool.pages.size();
+		scan = tool.add_page("Scan", "crosshairs");
 
 		tool.section(pairing, "Open on the phone");
 		tool.note(pairing, "Scan the code with the camera of the phone (same network). It opens the remote and pairs it.");
@@ -277,6 +318,23 @@ class webremote_menu
 		new_pin_btn.on_click([this]() {
 			this.remote.new_pin();
 		});
+		tool.section(pairing, "Announce");
+		tool.note(pairing, "Tells a web address of yours (a team app) that the web remote is on, so it can open it. Playing stays in this network.");
+		announce_row = pairing.widget().fixed_height(WEB_REMOTE_ROW_H).anchor_left(0).anchor_right(0).layout(nanogui.layout_horizontal());
+		announce_btn = announce_row.pushbutton("Announce").icon(nanogui.icon("link")).fixed_width(130)
+			.tooltip("Off at the start. On, the address gets the network address of this computer, the PIN and the name of the project, every minute while the web remote is on.\n[[wiki:Web-Remote#announce]]");
+		announce_btn.pushed(remote.config.announce ? true : false);
+		announce_btn.on_change([this](v) {
+			this.set_announce(v);
+		});
+		announce_box = announce_row.textbox(remote.config.announce_url).fixed_width(520).placeholder("https://… the address the app gives you")
+			.tooltip("Paste the address the app shows. It belongs to you: whoever has it can announce a web remote as you.");
+		//The address is kept without Announce as well: the projects of the app in the Assets tab need only it
+		announce_box.on_change([this](text) {
+			if(std.string(text).strip() != this.remote.config.announce_url)
+				this.remote.set_announce(None, text);
+		});
+		announce_label = pairing.label("").font_size(13).text_color(TOOLWINDOW_TEXT_2).fixed_height(22);
 		tool.section(pairing, "Trust");
 		tool.note(pairing, "Only paired phones can play. They reach the transport, the blackout, the clips and the controls on the");
 		tool.note(pairing, "pages, nothing else (no files, projects or settings). Plain HTTP: use a network of your own");
@@ -284,6 +342,7 @@ class webremote_menu
 
 		build_pages_page(page);
 		build_preview_page(preview);
+		build_scan_page(scan);
 	}
 
 	build_pages_page(page) {
@@ -423,17 +482,195 @@ class webremote_menu
 		tool.show();
 	}
 
-	//The QR code: white quiet zone of 4 modules, black modules as quads (nvgFillPolygons: one call)
-	set_qr(text) {
-		if(text == qr_text)
+	// =========================================================================
+	// The page Scan: the venue scanned with a phone (engine/stage/stage_scan.shio)
+	// =========================================================================
+
+	build_scan_page(page) {
+		tool.section(page, "Scan the venue with a phone");
+		tool.note(page, "A phone films the room on a page of the web remote. VibeVJ makes a 3D scan (Gaussian splats) from the");
+		tool.note(page, "film and puts it on the stage, with its floor at 0 and in metres. A finished scan of a scanner app");
+		tool.note(page, "(.ply, .splat) can be sent from the phone too.");
+		//(0xf030, 0xf019: Font Awesome "camera" and "download", which nanogui.icon() has no names for)
+		scan_btn = page.pushbutton("Phones can send scans").icon(0xf030).fixed_height(30).fixed_width(300)
+			.tooltip("Lets paired phones send pictures of the room and scan files. They are kept in assets/Stage/Scans, and the scan goes onto the stage. Off by default. Not in show mode.\n[[wiki:Stage#scan-the-venue-with-a-phone]]");
+		scan_btn.pushed(remote.config.scan ? true : false);
+		scan_btn.on_change([this](v) {
+			this.remote.set_scan(v ? 1 : 0);
+			if(v)
+				this.check_scan_tools();
+		});
+		scan_qr_view = page.widget().fixed_size(vec2f(WEB_REMOTE_QR_SIZE, WEB_REMOTE_QR_SIZE));
+		scan_qr_view.on_draw([this]() {
+			this.draw_quads(this.scan_qr_quads);
+		});
+		scan_url_label = page.label("").font_size(15).fixed_height(24);
+
+		tool.section(page, "Scan tools");
+		scan_tools_label = page.label("").font_size(13).text_color(TOOLWINDOW_TEXT_2).fixed_height(22);
+		scan_install_btn = page.button("Install the scan tools…").icon(0xf019).fixed_height(28).fixed_width(300)
+			.tooltip("COLMAP (finds where the camera was for each picture) and Brush (trains the splats on the graphics card): free programs, installed once for every project, " + STAGE_SCAN_SIZE + ". A finished scan (.ply, .splat) needs neither.");
+		scan_install_btn.on_click([this]() {
+			this.install_scan_tools();
+		});
+
+		tool.section(page, "Scans");
+		scan_empty = tool.note(page, "No scan yet.");
+		scan_rows = [];
+		for(i = 0; i < WEB_REMOTE_SCAN_ROWS; i++) {
+			row = page.widget().fixed_height(WEB_REMOTE_ROW_H).anchor_left(0).anchor_right(0).layout(nanogui.layout_horizontal());
+			text = row.label("").font_size(13).fixed_width(430).fixed_height(WEB_REMOTE_ROW_H - 4);
+			//(stop is a method of this class: the locals have other names)
+			build_b = row.button("Build again").fixed_width(96).fixed_height(WEB_REMOTE_ROW_H - 4)
+				.tooltip("Builds the scan again from its pictures (they are kept in assets/Stage/Scans)");
+			stop_b = row.button("Stop").fixed_width(60).fixed_height(WEB_REMOTE_ROW_H - 4);
+			index = i;
+			build_b.on_click([this, index]() {
+				this.scan_action(index, "build");
+			});
+			stop_b.on_click([this, index]() {
+				this.scan_action(index, "stop");
+			});
+			row.visible(false);
+			scan_rows.push_back([row = row, text = text, build = build_b, stop = stop_b, id = ""]);
+		}
+		//the labels of the page follow the jobs twice a second while the page shows
+		scan_tools_label.on_draw([this]() {
+			now = std.millis_steady();
+			if(now - this.scan_refreshed < 500)
+				return;
+			this.scan_refreshed = now;
+			this.refresh_scan();
+		});
+	}
+
+	//Opens the window on its page Scan (Stage > Add > Scan with a phone)
+	show_scan() {
+		show();
+		tool.show_page(scan_page);
+		check_scan_tools();
+	}
+
+	//Looks on disk what is installed and which scans are there, on a thread (no file system while drawing)
+	check_scan_tools() {
+		worker = std.thread([]() {
+			stage_scan_check_tools();
+			stage_scan_adopt();
+		});
+		worker.run();
+	}
+
+	//Installs the scan tools after a question (a download)
+	install_scan_tools() {
+		if(nanogui.show_mode())
+			return false;
+		answer = engine.ask(["Install", "Cancel"], "A scan is built from the pictures with COLMAP (finds where the camera was) and Brush (trains the splats on the graphics card). "
+			+ "Both are free programs, installed once for every project: " + STAGE_SCAN_SIZE + ". Install them now?", "Install the scan tools");
+		if(answer != "Install")
+			return false;
+		stage_scan_install();
+		return true;
+	}
+
+	scan_action(index, what) {
+		if(index < 0 || index >= scan_rows.size())
 			return;
-		qr_text = text;
-		qr_quads = [];
+		found = stage_scan_job(scan_rows[index].id);
+		if(!found)
+			return;
+		if(what == "stop") {
+			stage_scan_cancel(found);
+			return;
+		}
+		if(nanogui.show_mode())
+			return;
+		if(stage_scan_check_tools().state != "ready") {
+			if(install_scan_tools()) {
+				found.state = "waiting";
+				found.status = "Waiting for the scan tools";
+			}
+			return;
+		}
+		res = stage_scan_build(found);
+		if(std.is_string(res))
+			std.warn("Scan: " + res);
+	}
+
+	//"Hall · building · Training the splats 40 %"
+	scan_line(j) {
+		text = j.name + "  ·  ";
+		if(j.state == "receiving")
+			text += "receiving" + (j.frames ? ", " + j.frames + " pictures" : "");
+		else if(j.state == "waiting")
+			text += j.status ? j.status : "waiting";
+		else if(j.state == "building")
+			text += (j.status ? j.status : "building") + (j.total > 1 ? " " + std.int(100 * j.done / j.total) + " %" : "");
+		else if(j.state == "done")
+			text += "on the stage" + (j.kind == "frames" ? ", " + j.frames + " pictures" : "") + (j.warning ? " (see the tooltip)" : "");
+		else if(j.state == "stopped")
+			text += "stopped" + (j.frames ? ", " + j.frames + " pictures" : "");
+		else
+			text += std.string(j.error).split("\n")[0];
+		return text;
+	}
+
+	refresh_scan() {
+		//set over MCP (set_web_remote_scan): the button follows
+		if((scan_btn.pushed() ? 1 : 0) != remote.config.scan)
+			scan_btn.pushed(remote.config.scan ? true : false);
+		on = remote.running && remote.config.scan;
+		text = on ? remote.scan_url() : "";
+		if(text != scan_qr_text) {
+			scan_qr_text = text;
+			scan_qr_quads = qr_quads_of(text);
+		}
+		scan_url_label.caption(on ? remote.url() + "scan  ·  PIN " + remote.config.pin
+			: (remote.running ? "Switch on \"Phones can send scans\" for the code." : "The web remote is off: switch it on in Devices › Network › Web remote."));
+		t = stage_scan_tools();
+		line = "";
+		if(t.state == "ready")
+			line = "Installed.";
+		else if(t.state == "installing")
+			line = (t.status ? t.status : "Installing") + (t.progress ? "  ·  " + t.progress : "") + "…";
+		else if(t.state == "error")
+			line = std.string(t.error).split("\n")[0];
+		else if(t.state == "missing")
+			line = "Not installed (" + STAGE_SCAN_SIZE + "). Pictures a phone sends wait until they are.";
+		else
+			line = "…";
+		scan_tools_label.caption(line).text_color(t.state == "error" ? vec4f(1.0, 0.35, 0.4, 1.0) : TOOLWINDOW_TEXT_2);
+		scan_tools_label.tooltip(t.state == "error" && t.detail ? std.string(t.detail) : "");
+		scan_install_btn.visible(t.state == "missing" || t.state == "error");
+		jobs = stage_scan_jobs();
+		scan_empty.visible(jobs.size() == 0);
+		for(i = 0; i < scan_rows.size(); i++) {
+			r = scan_rows[i];
+			if(i >= jobs.size()) {
+				if(r.row.visible())
+					r.row.visible(false);
+				r.id = "";
+				continue;
+			}
+			j = jobs[i];
+			r.id = j.id;
+			if(!r.row.visible())
+				r.row.visible(true);
+			r.text.caption(scan_line(j)).text_color(j.state == "error" ? vec4f(1.0, 0.35, 0.4, 1.0) : (j.state == "done" ? vec4f(0.24, 0.86, 0.52, 1.0) : TOOLWINDOW_TEXT_2));
+			r.text.tooltip(j.state == "error" ? std.string(j.error) + (j.detail ? "\n" + j.detail : "") : (j.warning ? std.string(j.warning) : std.string(j.detail)));
+			r.build.visible(j.kind == "frames" && (j.state == "done" || j.state == "error" || j.state == "stopped"));
+			r.stop.visible(j.state == "building" || j.state == "waiting" || j.state == "receiving");
+		}
+	}
+
+	//The dark modules of the QR code of a text as quads in a square of WEB_REMOTE_QR_SIZE (a white quiet zone of 4
+	//modules around them), for nvgFillPolygons: one call
+	qr_quads_of(text) {
+		quads = [];
 		if(text == "")
-			return;
+			return quads;
 		qr = qr_encode(text, "M");
 		if(!qr)
-			return;
+			return quads;
 		n = qr.width;
 		cell = math.floor(WEB_REMOTE_QR_SIZE / (n + 8));
 		off = (WEB_REMOTE_QR_SIZE - cell * n) / 2.0;
@@ -452,22 +689,35 @@ class webremote_menu
 				y0 = off + y * cell;
 				y1 = y0 + cell;
 				for(p : [x0, y0, x1, y0, x1, y1, x0, y1])
-					qr_quads.push_back(p);
+					quads.push_back(p);
 				x = run;
 			}
 		}
+		return quads;
+	}
+
+	//The QR code: white quiet zone of 4 modules, black modules as quads (nvgFillPolygons: one call)
+	set_qr(text) {
+		if(text == qr_text)
+			return;
+		qr_text = text;
+		qr_quads = qr_quads_of(text);
 	}
 
 	draw_qr() {
+		draw_quads(qr_quads);
+	}
+
+	draw_quads(quads) {
 		nanogui.nvgBeginPath();
 		nanogui.nvgRoundedRect(vec2f(0, 0), vec2f(WEB_REMOTE_QR_SIZE, WEB_REMOTE_QR_SIZE), 8);
-		nanogui.nvgFillColor(qr_quads.size() > 0 ? vec4f(1.0, 1.0, 1.0, 1.0) : vec4f(1.0, 1.0, 1.0, 0.06));
+		nanogui.nvgFillColor(quads.size() > 0 ? vec4f(1.0, 1.0, 1.0, 1.0) : vec4f(1.0, 1.0, 1.0, 0.06));
 		nanogui.nvgFill();
-		if(qr_quads.size() == 0)
+		if(quads.size() == 0)
 			return;
 		nanogui.nvgFillColor(vec4f(0.0, 0.0, 0.0, 1.0));
 		nanogui.nvgShapeAntiAlias(false);
-		nanogui.nvgFillPolygons(qr_quads, 4);
+		nanogui.nvgFillPolygons(quads, 4);
 		nanogui.nvgShapeAntiAlias(true);
 	}
 
@@ -569,12 +819,14 @@ class webremote_menu
 				phones_connected = r.stream_count(),
 				phones_paired = r.device_count(),
 				phone_edit = r.config.phone_edit,
+				announce = [on = r.config.announce, status = r.config.announce ? r.announcer.status : ""],
+				scan = [on = r.config.scan, url = r.running && r.config.scan ? r.url() + "scan" : "", tools = stage_scan_tools().state],
 				pages = page_list,
 				controls = r.all_controls(),
 				preview = preview,
 				error = r.error,
 			];
-		}, "Web remote (phones and tablets): on or off, its address, how many phones are paired and connected, its pages with their controls (controls: all of them, with their page), whether phones may edit the pages, and the live preview (on, fps, width, quality, sources, the pictures made now and what they cost). The PIN is shown only in VibeVJ.");
+		}, "Web remote (phones and tablets): on or off, its address, how many phones are paired and connected, its pages with their controls (controls: all of them, with their page), whether phones may edit the pages, whether phones can send scans of the venue (scan: on, the address of its page, the scan tools; the scans: list_stage_scans of the stage), and the live preview (on, fps, width, quality, sources, the pictures made now and what they cost). The PIN is shown only in VibeVJ.");
 
 		ai.register("add_web_remote_control", [
 			control = "&string(): The full path of the control (full_path of get_local_control of a generator)",
@@ -659,5 +911,14 @@ class webremote_menu
 			this.dirty = true;
 			return [ok = 1, preview = this.remote.preview_info()];
 		}, "Web remote: the live preview of the phones (a small JPEG picture of an output or a view, made only while a phone shows it). A setting of this computer, not of the project.");
+
+		ai.register("set_web_remote_scan", [
+			on = "&int(): 1 lets paired phones send scans of the venue (pictures and scan files into assets/Stage/Scans), 0 not (the default)",
+		], [this](args) {
+			this.remote.set_scan(std.int(args.on) ? 1 : 0);
+			if(this.remote.config.scan)
+				this.check_scan_tools();
+			return [ok = 1, scan = this.remote.config.scan, url = this.remote.running && this.remote.config.scan ? this.remote.url() + "scan" : ""];
+		}, "Web remote: whether paired phones can send scans of the venue on its page /scan (a film of the room that VibeVJ builds into a Gaussian splat scan on the stage, or a finished .ply / .splat). A setting of this computer. The scans: list_stage_scans (live_path stage).");
 	}
 }

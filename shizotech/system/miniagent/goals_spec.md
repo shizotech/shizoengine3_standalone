@@ -25,7 +25,7 @@ GoalScheduler.tick()  ── windows, misfires, retries, stop policy, limits ─
 | `goal_tools.shio` | the agent operations: `get_goals`, `create_goal`, `update_goal`, `set_goal_status`, `run_goal_now` |
 | `goals.shio` | the CLI: `shz miniagent.goals ...` |
 | `agentspace_template/` | what `goals init` creates; a goal already in another status folder is not recreated as a proposed duplicate |
-| `goals_selftest.shio` | 231 checks, fake host + fake clock, no LLM |
+| `goals_selftest.shio` | 246 checks, fake host + fake clock, no LLM |
 
 ## The tree
 
@@ -81,7 +81,7 @@ policy:
   repeat_in_window: true           # windowed default: run again while the window is open
   max_runs_per_window: 6
   min_remaining: 20m               # no new run with less time left
-  stop_policy: checkpoint          # drain | checkpoint | cancel (at window end)
+  stop_policy: checkpoint          # drain | checkpoint (finish gracefully; no stop) | cancel (at window end)
   checkpoint_grace: 15m
   max_attempts: 3                  # consecutive failures per window
   retry_backoff: 10m
@@ -173,10 +173,13 @@ the loop, so a manual task starts and is settled within a moment, not within 15 
    follows the stop policy and counts as background work.
    A running task with no agent action for `stall_timeout` (`Workspace` task `last_update_ms`)
    is stopped and counts as a failed attempt — a deterministic watchdog, no LLM check.
-3. **Window end**: no new runs; open runs follow the stop policy — `drain` lets them finish,
-   `checkpoint` sends an update ("save your progress, report what is left") and stops after
-   `checkpoint_grace`, `cancel` stops at once. A stop request is not a stop: the run stays open
-   until the host reports it.
+3. **Window end**: no new runs; the owner is told once that the window has run out. Open runs
+    follow the stop policy — `drain` lets them finish (no update, no stop), `checkpoint` sends an
+    update ("save your progress, report what is left, finish gracefully") and, after
+    `checkpoint_grace`, sends one more gentle "finish now" reminder — it never stops the task —
+    `cancel` stops at once and names that policy. A stop request / window end is not a failure:
+    the run stays open until the host reports it; a window whose only run was stopped that way
+    closes as done, not failed (unless another run of the window failed).
 4. **Activate** due windows exactly once — the key is `goal id @ window start (UTC)`, stored
    before anything is dispatched, so restarts and repeated ticks never duplicate a window.
    A window that started while the scheduler was down follows `misfire`: `run_if_open` (start

@@ -1,0 +1,649 @@
+//LED controller: one of our own controllers (ESP32, _microcontroller/esp_shizoscriptV3) with what it can do beside
+//Art-Net: its scenes, brightness, beat source and automatic show, animations recorded here and kept on it, backups, and
+//the page for the phone. The network part is led_link.shio.
+//The show lives on the controller: the controls here follow it (a change from the phone moves them), and loading a
+//project does not change it. A linked control or a MIDI button does.
+
+import nanogui;
+
+using eigen;
+
+#include "engine/patch/patch"
+#include "engine/patch/ledmap"
+#include "engine/stage/stage"
+#include "engine/stage/stage_leds"
+#include "led_link"
+#include "led_setup"
+#include "engine/webremote/qrcode"
+
+link = None;        //its thread holds it until stop()
+recorder = None;
+
+ROW = 28;
+GAP = 4;
+NOTE_HEIGHT = 22;
+NO_NODE = "No controller";
+SCENE_BUTTONS = 12;
+SCENE_COLUMNS = 3;
+SCENE_WIDTH = 126;
+QR_SIZE = 148;
+BEAT_SOURCES = ["auto", "djwatch", "mic", "fixed"];
+
+engine = None;
+net = None;
+text_2 = None;
+
+selector = None;
+entries = [];       //the MAC of each entry behind NO_NODE
+info = None;
+note = None;
+controller_name = "";
+
+own_show = None;
+scene_buttons = [];
+scene_rows = [];
+scene_empty = None;
+brightness = None;
+speed = None;
+blackout = None;
+beat_source = None;
+beat_line = None;
+auto_show = None;
+auto_bars = None;
+auto_phrase = None;
+
+clip_name = None;
+clip_bars = None;
+record_btn = None;
+clip_combo = None;
+play_btn = None;
+clip_combo_text = "";  //its items, to fill it only when they changed
+
+backup_combo = None;
+online_buttons = [];  //need an answer of the controller
+backups = [];
+qr_view = None;
+qr_text = "";
+qr_quads = [];
+address = None;
+
+filling = false;    //the controls are set from the status, that is no change by the user
+layout_to_load = None;  //a fetched layout for the LED Mapper: loaded in update(), a worker thread must not touch widgets
+touched = [];       //key -> std.millis_steady() of the last change here: the status does not pull a control back
+seen_revision = -1;
+last_look = 0;
+last_update = 0;    //std.millis_steady() of the last frame
+
+theme_color(t, key, fallback) {
+	if(t && t.has(key)) {
+		c = t[key];
+		return vec4f(c.r, c.g, c.b, c.a);
+	}
+	return fallback;
+}
+
+//A change by the user, a link or a MIDI controller
+change(key, value) {
+	if(filling || !link || !link.status)
+		return;
+	touched[key] = std.millis_steady();
+	c = [];
+	c[key] = value;
+	link.control(c);
+}
+
+untouched(key) {
+	return !touched.has(key) || std.millis_steady() - touched[key] > 1500;
+}
+
+is_controller(dev) {
+	//The controllers are Art-Net nodes and ShizoNet devices at the same time; other nodes are only the first
+	try {
+		d = net.find_device(dev.mac());
+		return d && d.type() != "artnet" ? true : false;
+	}
+	catch(e) {}
+	return false;
+}
+
+fill_selector() {
+	items = [NO_NODE];
+	entries = [];
+	sel = 0;
+	devs = net.artnet_devices();
+	for(i = 0; i < devs.size(); i++) {
+		if(!is_controller(devs[i]))
+			continue;
+		items.push_back(devs[i].name());
+		entries.push_back(devs[i].mac());
+		if(link.mac && devs[i].mac() == link.mac)
+			sel = items.size() - 1;
+	}
+	if(link.mac && sel == 0) {
+		items.push_back((controller_name ? controller_name : link.mac) + " (not found)");
+		entries.push_back(link.mac);
+		sel = items.size() - 1;
+	}
+	filling = true;
+	selector.items(items);
+	selector.selected(sel);
+	filling = false;
+}
+
+fill_backups() {
+	backups = [];
+	items = ["Pick a backup…"];
+	if(fileio.exists(LED_BACKUP_DIR)) {
+		dirs = fileio.dirs(LED_BACKUP_DIR, false);
+		for(i = 0; i < dirs.size(); i++) {
+			if(!fileio.exists(LED_BACKUP_DIR + "/" + dirs[i] + "/backup.json"))
+				continue;
+			backups.push_back(dirs[i]);
+			items.push_back(dirs[i]);
+		}
+	}
+	keep = backup_combo.selected();
+	backup_combo.items(items);
+	backup_combo.selected(keep < items.size() ? keep : 0);
+}
+
+file_name(text) {
+	return std.string(text).removecharsexcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-");
+}
+
+//The LED Mappers of the project: [generator, ...]
+led_mappers() {
+	list = [];
+	for(f : engine.ai_interfaces) {
+		try {
+			if(f.has_query("add_path_segment"))
+				list.push_back(f.target);
+		}
+		catch(e) {}
+	}
+	return list;
+}
+
+//What a job, a recording or the controller says
+show_note() {
+	if(recorder) {
+		note.caption(recorder.started ? "Recording " + std.int(recorder.progress() * 100.0) + " %" : "Recording starts on the next bar");
+		return;
+	}
+	if(link.job_text)
+		note.caption(link.job_text + (link.job_progress > 0.0 ? " " + std.int(link.job_progress * 100.0) + " %" : " …"));
+	else if(link.job_error)
+		note.caption(link.job_error);
+	else
+		note.caption(link.job_done);
+}
+
+//--- buttons ---------------------------------------------------------------------------------------
+
+start_record() {
+	if(recorder) {
+		recorder = None;
+		link.job_done = "Recording stopped";
+		show_note();
+		return;
+	}
+	if(!link.online() || link.busy())
+		return;
+	name = std.string(clip_name.value());
+	if(name == "")
+		name = "Animation " + (link.status.clips.size() + 1);
+	timeline = engine.timeline;
+	playing = timeline && timeline.play_btn.value() ? true : false;
+	rec = led_recorder();
+	error = rec.begin(net.find_artnet_device(link.mac), link.status.layout, name, clip_bars.value() * 4, playing,
+		timeline ? timeline.bpm_ctrl.value() : 120.0);
+	link.job_done = "";
+	link.job_error = error;
+	if(!error)
+		recorder = rec;
+	show_note();
+}
+
+finish_record() {
+	clip = recorder.clip();
+	recorder = None;
+	link.add_job("Sending the animation", "\"" + clip.name + "\" is on the controller", [clip](l) { return l.send_clip(clip); });
+}
+
+selected_clip() {
+	i = clip_combo.selected();
+	if(!link.status || i < 0 || i >= link.status.clips.size())
+		return None;
+	return link.status.clips[i];
+}
+
+store_layout() {
+	mappers = led_mappers();
+	if(!mappers.size()) {
+		link.job_error = "No LED Mapper open: put one into a view first.";
+		show_note();
+		return;
+	}
+	text = std.string(mappers[0].impl.save_state());
+	link.add_job("Saving the LED Mapper", "The layout of the LED Mapper is on the controller", [text](l) {
+		r = l.request("led_store_set", [key = "ledmapper", text = text], 5000);
+		return !r ? "The controller does not answer." : (r.ok ? "" : r.error);
+	});
+}
+
+fetch_layout() {
+	link.add_job("Fetching the layout", "The LED Mapper has the layout of the controller", [](l) {
+		dev = l.device();
+		text = dev ? dev.get("led_store_get", "ledmapper", 5000) : None;
+		if(!std.is_string(text))
+			return "The controller does not answer.";
+		if(text == "")
+			return "No layout was saved on this controller.";
+		layout_to_load = std.json(text);
+		return layout_to_load ? "" : "The layout can not be read.";
+	});
+}
+
+group_from_controller() {
+	mappers = led_mappers();
+	if(!mappers.size() || !link.status || !link.status.layout) {
+		link.job_error = mappers.size() ? "The controller has no LEDs set up." : "No LED Mapper open: put one into a view first.";
+		show_note();
+		return;
+	}
+	state = mappers[0].impl.save_state().copy();
+	if(!std.is_json(state.fixture_scenes) || !state.fixture_scenes.size())
+		state.fixture_scenes = [[name = "Scene 1", groups = []]];
+	scene = state.fixture_scenes[0];
+	if(!std.is_json(scene.groups))
+		scene.groups = [];
+	scene.groups.push_back(led_mapper_group(link.status, link.mac));
+	mappers[0].impl.load_state(state);
+	link.job_error = "";
+	link.job_done = "The LED Mapper has a new group with the outputs of " + link.status.name;
+	show_note();
+}
+
+//The LEDs of the LED Mappers in space: the controller runs its own effects through them
+send_setup() {
+	mappers = led_mappers();
+	if(!mappers.size() || !link.status || !link.status.layout) {
+		link.job_error = mappers.size() ? "The controller does not answer." : "No LED Mapper open: put one into a view first.";
+		show_note();
+		return;
+	}
+	groups = [];
+	for(m : mappers) {
+		mapper = m.impl.module.get("mapper");
+		if(!mapper || !mapper.build_data)
+			continue;
+		aspect = mapper.size_x.value() / math.max(1.0, std.float(mapper.size_y.value()));
+		for(g : led_setup_groups(mapper.scenes, mapper.build_data, engine.stage, aspect))
+			groups.push_back(g);
+	}
+	made = led_setup_build(groups, link.status.layout, link.mac);
+	if(made.error) {
+		link.job_error = made.error;
+		show_note();
+		return;
+	}
+	setup = made.setup;
+	link.add_job("Sending the 3D setup", made.pieces + (made.pieces == 1 ? " group, " : " groups, ") + made.leds + " LEDs are on the controller",
+		[setup](l) { return l.send_setup(setup); });
+}
+
+save_backup() {
+	if(!link.status)
+		return;
+	folder = LED_BACKUP_DIR + "/" + file_name(link.status.name) + " " + std.date("%Y-%m-%d %H-%M-%S");
+	link.add_job("Saving a backup", "Saved in " + folder, [folder](l) {
+		fileio.mkdir(LED_BACKUP_DIR);
+		return l.save_backup(folder);
+	});
+}
+
+restore_backup() {
+	i = backup_combo.selected() - 1;
+	if(i < 0 || i >= backups.size()) {
+		link.job_error = "Pick a backup first.";
+		show_note();
+		return;
+	}
+	folder = LED_BACKUP_DIR + "/" + backups[i];
+	link.add_job("Restoring", "The controller has the backup", [folder](l) { return l.load_backup(folder); });
+}
+
+//The dark modules of a QR code as quads for nvgFillPolygons, white rim of 4 modules (as in webremote_menu.shio)
+qr_quads_of(text) {
+	quads = [];
+	qr = qr_encode(text, "M");
+	if(!qr)
+		return quads;
+	n = qr.width;
+	cell = math.floor(QR_SIZE / (n + 8));
+	off = (QR_SIZE - cell * n) / 2.0;
+	for(y = 0; y < n; y++) {
+		for(x = 0; x < n; x++) {
+			if(!qr.modules[y * n + x])
+				continue;
+			run = x;
+			for(run < n && qr.modules[y * n + run])
+				run++;
+			for(p : [off + x * cell, off + y * cell, off + run * cell, off + y * cell, off + run * cell, off + (y + 1) * cell, off + x * cell, off + (y + 1) * cell])
+				quads.push_back(p);
+			x = run;
+		}
+	}
+	return quads;
+}
+
+//--- what is shown ---------------------------------------------------------------------------------
+
+show_info() {
+	if(!link.mac)
+		info.caption("Pick one of your LED controllers");
+	else if(link.online()) {
+		s = link.status;
+		leds = 0;
+		if(s.layout) {
+			for(t : s.layout.types)
+				leds += t.leds;
+		}
+		info.caption(s.ip + " · " + leds + " LEDs · " + (s.own_effects || !s.receiving ? "runs its own show" : "shows VibeVJ") + " · " + std.int(s.free_space / 1024) + " KB free");
+	}
+	else if(link.device())
+		info.caption("Connected, but its firmware is too old for this: update it");
+	else
+		info.caption("Not found on the network");
+}
+
+beat_index(name) {
+	for(i = 0; i < BEAT_SOURCES.size(); i++) {
+		if(BEAT_SOURCES[i] == name)
+			return i;
+	}
+	return 0;
+}
+
+show_status() {
+	s = link.status;
+	show_info();
+	on = link.online();
+	for(b : online_buttons)
+		b.enabled(on);
+	if(!s)
+		return;
+	controller_name = s.name;
+	filling = true;
+	if(untouched("own_effects"))
+		own_show.value(s.own_effects);
+	if(untouched("master"))
+		brightness.value(s.master);
+	if(untouched("speed"))
+		speed.value(s.speed);
+	if(untouched("blackout"))
+		blackout.value(s.blackout);
+	if(untouched("beat_source"))
+		beat_source.value(beat_index(s.beat_source));
+	if(untouched("auto_on"))
+		auto_show.value(s.auto_on);
+	if(untouched("auto_bars"))
+		auto_bars.value(s.auto_bars);
+	if(untouched("auto_phrase"))
+		auto_phrase.value(s.auto_phrase);
+	for(i = 0; i < SCENE_BUTTONS; i++) {
+		b = scene_buttons[i];
+		there = i < s.scenes.size();
+		b.visible(there);
+		if(there)
+			b.caption(s.scenes[i]);
+		if(untouched("scene"))
+			b.value(there && s.scene == i ? 1 : 0);
+	}
+	for(i = 0; i < scene_rows.size(); i++)
+		scene_rows[i].visible(s.scenes.size() > i * SCENE_COLUMNS);
+	scene_empty.visible(s.scenes.size() == 0);
+
+	names = [];
+	for(c : s.clips)
+		names.push_back(c.name + (c.beats ? " · " + c.beats + " beats" : " · " + std.int(math.round(c.seconds)) + " s") + (c.id == s.clip ? " (plays)" : ""));
+	if(!names.size())
+		names.push_back("No animations on the controller");
+	if(std.string(names) != clip_combo_text) {
+		clip_combo_text = std.string(names);
+		keep = clip_combo.selected();
+		clip_combo.items(names);
+		clip_combo.selected(keep < names.size() ? keep : 0);
+	}
+	c = selected_clip();
+	plays = c && c.id == s.clip;
+	play_btn.caption(plays ? "Stop" : "Play").icon(nanogui.icon(plays ? "stop" : "play"));
+	filling = false;
+
+	sources = [djwatch = "DJ Watch", mic = "the microphone", fixed = "a fixed tempo"];
+	tenths = std.int(math.round(s.bpm * 10.0));
+	line = std.int(tenths / 10) + "." + (tenths % 10) + " BPM from " + (sources[s.beat_now] ?? s.beat_now);
+	if(s.beat_now == "djwatch" && s.dj.title)
+		line += " · " + s.dj.title;
+	beat_line.caption(line);
+
+	url = "http://" + s.ip;
+	if(url != qr_text) {
+		qr_text = url;
+		address.caption(url);
+		qr_quads = qr_quads_of(url);
+	}
+	if(s.clip_error && !link.job_error)
+		note.caption(s.clip_error);
+}
+draw_qr() {
+	nanogui.nvgBeginPath();
+	nanogui.nvgRoundedRect(vec2f(0, 0), vec2f(QR_SIZE, QR_SIZE), 6);
+	nanogui.nvgFillColor(qr_quads.size() ? vec4f(1.0, 1.0, 1.0, 1.0) : vec4f(1.0, 1.0, 1.0, 0.06));
+	nanogui.nvgFill();
+	if(!qr_quads.size())
+		return;
+	nanogui.nvgFillColor(vec4f(0.0, 0.0, 0.0, 1.0));
+	nanogui.nvgShapeAntiAlias(false);
+	nanogui.nvgFillPolygons(qr_quads, 4);
+	nanogui.nvgShapeAntiAlias(true);
+}
+
+update(generator, tl_pos, pos_delta) {
+	if(!link)
+		return;
+	if(recorder) {
+		now = std.millis_steady();
+		if(recorder.update(tl_pos, (now - last_update) / 1000.0))
+			finish_record();
+		show_note();
+	}
+	if(layout_to_load) {
+		mappers = led_mappers();
+		state = layout_to_load;
+		layout_to_load = None;
+		if(mappers.size())
+			mappers[0].impl.load_state(state);
+		else {
+			link.job_done = "";
+			link.job_error = "No LED Mapper open: put one into a view first.";
+		}
+	}
+	now = std.millis_steady();
+	last_update = now;
+	if(link.revision != seen_revision || now - last_look > 500) {
+		last_look = now;
+		if(link.revision != seen_revision) {
+			seen_revision = link.revision;
+			show_note();
+		}
+		show_status();
+	}
+	else if(link.job_text)
+		show_note();
+}
+
+on_free() {
+	if(link)
+		link.stop();
+	recorder = None;
+	link = None;
+}
+
+//Two halves of a row
+half(row, right) {
+	h = row.widget().anchor_top(0).anchor_bottom(0);
+	if(right)
+		h.anchor_left(0.5, "percent").anchor_right(0);
+	else
+		h.anchor_left(0).anchor_right(0.5, "percent");
+	return h;
+}
+
+row_button(row, right, caption, icon, tip, fn) {
+	b = half(row, right).button(caption).icon(nanogui.icon(icon)).anchor_left(right ? GAP / 2 : 0).anchor_right(right ? 0 : GAP / 2).anchor_top(0).anchor_bottom(0);
+	b.tooltip(tip);
+	b.on_click(fn);
+	online_buttons.push_back(b);
+	return b;
+}
+
+entry(generator, area) {
+	generator.window.fixed_size(vec2f(440, 640));
+	engine = std.global("engine");
+	net = engine.net;
+	link = led_link(net);
+	link.start();
+	t = area.theme().to_json();
+	text_2 = theme_color(t, "text_secondary_color", vec4f(155 / 255.0, 155 / 255.0, 160 / 255.0, 1.0));
+
+	//Under the scrolling part, so an answer shows wherever the button was
+	note = area.label("").anchor_left(4).anchor_right(4).anchor_bottom(0).fixed_height(NOTE_HEIGHT);
+	area = area.vscroll().anchor(0).anchor_bottom(NOTE_HEIGHT).content().layout(nanogui.layout_vertical());
+
+	selector = area.combobox().items([NO_NODE]).fixed_height(ROW);
+	selector.tooltip("Our LED controllers that answered on the network. Other [[art-net|Art-Net]] nodes are not in this list\n[[wiki:LED-Controller]]");
+	selector.on_open([]() { fill_selector(); });
+	selector.on_change([](v, text) {
+		if(filling)
+			return;
+		if(v == 0 || v > entries.size()) {
+			controller_name = "";
+			link.select("");
+		}
+		else
+			link.select(entries[v - 1]);
+		show_info();
+	});
+	info = area.label("").text_color(text_2).fixed_height(20);
+
+	own_show = area.controlbutton("OWN SHOW").caption("Run its own show").push(1).value(0)
+		.tooltip("On: the controller ignores Art-Net and plays its scenes and animations. Off: it shows what VibeVJ sends, and its own show 10 s after nothing comes any more");
+	own_show.callback([](v) { change("own_effects", v > 0.5 ? 1 : 0); });
+
+	show = area.collapsable("Show").expanded(true).content().layout(nanogui.layout_vertical());
+	for(r = 0; r < SCENE_BUTTONS / SCENE_COLUMNS; r++) {
+		row = show.widget().layout(nanogui.layout_horizontal()).visible(false);
+		scene_rows.push_back(row);
+		for(c = 0; c < SCENE_COLUMNS; c++) {
+			index = r * SCENE_COLUMNS + c;
+			b = row.controlbutton("SCENE " + (index + 1)).push(1).fixed_width(SCENE_WIDTH).visible(false)
+				.tooltip("Plays this scene of the controller. It keeps its place, so a MIDI button stays on scene " + (index + 1));
+			b.callback([index](v) {
+				//A click on the scene that plays starts it again
+				if(v > 0.5 || (link && link.status && link.status.scene == index))
+					change("scene", index);
+			});
+			scene_buttons.push_back(b);
+		}
+	}
+	scene_empty = show.label("No scenes yet: save them on the page of the controller (LIVE)").text_color(text_2).fixed_height(20);
+	brightness = show.controlslider("BRIGHTNESS").caption("Brightness").value(1.0).tooltip("Master of its own show, 0 to 1. What VibeVJ sends stays as it is");
+	brightness.callback([](v) { change("master", v); });
+	speed = show.controlslider("SPEED").caption("Speed").min(0.0).max(2.0).value(1.0).tooltip("1: the effects and animations move with the beat, 0.5 half as fast, 2 twice as fast");
+	speed.callback([](v) { change("speed", v); });
+	blackout = show.controlbutton("BLACKOUT").caption("Blackout").push(1).value(0).tooltip("Its own show goes dark");
+	blackout.callback([](v) { change("blackout", v > 0.5 ? 1 : 0); });
+	beat_source = show.controlcombo("BEAT").caption("Beat").items(["Auto", "DJ Watch", "Mic", "Fixed"]).segmented(true)
+		.tooltip("Where its beat comes from. Auto: DJ Watch while a deck plays, else its microphone, else the last tempo");
+	beat_source.callback([](v) { change("beat_source", BEAT_SOURCES[math.clamp(std.int(v), 0, 3)]); });
+	beat_line = show.label("").text_color(text_2).fixed_height(20);
+	auto_show = show.controlbutton("AUTO SHOW").caption("Change scenes by itself").push(1).value(0).tooltip("The next scene after the bars below");
+	auto_show.callback([](v) { change("auto_on", v > 0.5 ? 1 : 0); });
+	auto_bars = show.controlint("AUTO BARS").caption("Bars per scene").min(1).max(256).value(16);
+	auto_bars.callback([](v) { change("auto_bars", std.int(v)); });
+	auto_phrase = show.controlbutton("AUTO PHRASE").caption("With DJ Watch: on a new part or cue").push(1).value(1)
+		.tooltip("While DJ Watch gives the beat, the scene changes when the track goes to its next part (break, drop …) or reaches a memory cue");
+	auto_phrase.callback([](v) { change("auto_phrase", v > 0.5 ? 1 : 0); });
+
+	anim = area.collapsable("Animations").expanded(true).content().layout(nanogui.layout_vertical());
+	clip_name = anim.controltext("CLIP NAME").caption("Name").value("").tooltip("An animation with this name on the controller is replaced");
+	clip_bars = anim.controlint("CLIP BARS").caption("Length in bars").min(1).max(64).value(4)
+		.tooltip("While the timeline plays, the recording starts on the next bar, and the animation follows the beat on the controller");
+	row = anim.widget().fixed_height(ROW);
+	record_btn = row.button("Record what VibeVJ sends").icon(nanogui.icon("circle")).anchor(0);
+	record_btn.tooltip("Records what VibeVJ sends to this controller and saves it there as an animation it plays without a computer. A second click stops\n[[wiki:LED-Controller#animations]]");
+	record_btn.on_click([]() { start_record(); });
+	online_buttons.push_back(record_btn);
+	clip_combo = anim.combobox().items(["No animations on the controller"]).fixed_height(ROW);
+	clip_combo.tooltip("The animations on the controller");
+	row = anim.widget().fixed_height(ROW);
+	play_btn = row_button(row, false, "Play", "play", "Plays the picked animation on the controller, or stops it", []() {
+		c = selected_clip();
+		if(c)
+			link.control([clip = c.id == link.status.clip ? "" : c.id]);
+	});
+	row_button(row, true, "Delete", "trash_alt", "Deletes the picked animation from the controller", []() {
+		c = selected_clip();
+		if(c)
+			link.control([delete_clip = c.id]);
+	});
+
+	setup = area.collapsable("LED Mapper and backup").expanded(true).content().layout(nanogui.layout_vertical());
+	send = setup.button("Send 3D setup to the controller").icon(nanogui.icon("project_diagram")).fixed_height(ROW);
+	send.tooltip("The controller learns where each LED of the LED Mapper is, on the stage or on the picture. Its own effects then run through the whole setup without this computer. Arrangements made on its page stay");
+	send.on_click([]() { send_setup(); });
+	online_buttons.push_back(send);
+	row = setup.widget().fixed_height(ROW);
+	row_button(row, false, "Outputs to LED Mapper", "plus", "Makes a group in the LED Mapper with one strip per output of the controller: LEDs, RGB / RGBW / RGBWW and addresses are right", []() { group_from_controller(); });
+	row_button(row, true, "Load layout", "arrow_down", "Takes the layout that was saved on the controller into the LED Mapper. It replaces what the LED Mapper has now", []() { fetch_layout(); });
+	row = setup.widget().fixed_height(ROW);
+	row_button(row, false, "Save layout on it", "arrow_up", "Saves the layout of the LED Mapper on the controller, so it is there on any computer the controller is plugged into", []() { store_layout(); });
+	row_button(row, true, "Back up controller", "save", "Saves everything of the controller (LED setup, effects, scenes, animations, saved layout) into a folder in led_controllers", []() { save_backup(); });
+	row = setup.widget().fixed_height(ROW);
+	backup_combo = half(row, false).combobox().items(["Pick a backup…"]).anchor_left(0).anchor_right(GAP / 2).anchor_top(0).anchor_bottom(0);
+	backup_combo.on_open([]() { fill_backups(); });
+	backup_combo.tooltip("The backups in the folder led_controllers");
+	row_button(row, true, "Restore on controller", "undo_alt", "Writes the picked backup to this controller: also to set up a second one the same way", []() { restore_backup(); });
+
+	phone = area.collapsable("Phone").expanded(true).content().layout(nanogui.layout_vertical());
+	address = phone.label("The address shows when the controller answers").text_color(text_2).fixed_height(20);
+	qr_view = phone.widget().fixed_size(vec2f(QR_SIZE, QR_SIZE));
+	qr_view.tooltip("Scan it with the phone in the same WLAN: scenes, animations, brightness and beat of the controller");
+	qr_view.on_draw([]() { draw_qr(); });
+
+	generator.register("get_controller", [], [](args) {
+		return [ok = true, value = [mac = link.mac, online = link.online() ? 1 : 0, status = link.status, busy = link.job_text, error = link.job_error]];
+	}, "The LED controller: online, its scenes, animations, brightness, beat source, LED layout");
+	generator.register("control_controller", [
+		change = "&any(): keys to change: scene (index), clip (id, empty: stop), master, speed, blackout, own_effects, auto_on, auto_bars, auto_phrase, beat_source (auto, djwatch, mic, fixed), bpm, save_scene (name)",
+	], [](args) {
+		if(!link.online())
+			return [ok = false, error = "The controller does not answer"];
+		link.control(args.change);
+		return [ok = true];
+	}, "Changes the show of the LED controller");
+
+	show_info();
+}
+
+save_state() {
+	return [mac = link ? link.mac : "", name = controller_name];
+}
+
+load_state(state) {
+	controller_name = state.has("name") ? state.name : "";
+	link.select(state.has("mac") ? state.mac : "");
+	fill_selector();
+	show_info();
+}

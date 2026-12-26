@@ -1,0 +1,422 @@
+// ═════════════════════════════════════════════════════════════════════════════
+//  goal_window_end_blind_test.shio — window-end stop policies, fake clock/host
+//
+//  Usage:  shz tests/goal_window_end_blind_test.shio
+//
+//  Only the scheduler's window-end behaviour is tested. The workspace is a
+//  throw-away tree below std.user_path()/miniagent; no model or network is used.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#include "goal_engine"
+
+passed = 0;
+failed = 0;
+
+check(name, cond, info = "") {
+	if(cond) {
+		passed++;
+		std.print("  PASS  ", name);
+	}
+	else {
+		failed++;
+		std.print("  FAIL  ", name, "  -> ", info);
+	}
+}
+
+section(name) {
+	std.print("\n── ", name);
+}
+
+BASE = fileio.absolute_path(std.string(std.user_path()) + "/miniagent/goal_window_end_blind_test_tmp_" + std.random_hash(6));
+TEMPLATE = __DIR__ + "/../agentspace_template";
+
+// 2026-10-20 22:00 UTC and 23:00 UTC. The goal below uses timezone: UTC,
+// so these are the local window start and end.
+W_START = 1792533600;
+W_END = 1792537200;
+GRACE = 300;
+
+class FakeClock {
+	t = 0;
+}
+
+class FakeHost {
+	tasks = [];
+	stops = [];
+	updates = [];
+	notes = [];
+	listeners = [];
+	workers = 4;
+	busy = 0;
+	idle = 100000;
+
+	add_task(name, goal) {
+		id = "t" + std.string(tasks.size() + 1);
+		tasks.push_back([taskid = id, name = name, task = goal, state = "research", report = "", last_update_ms = std.millis()]);
+		return id;
+	}
+
+	find(taskid) {
+		for(t : tasks) {
+			if(t.taskid == taskid)
+				return t;
+		}
+		return None;
+	}
+
+	inspect_task(taskid) {
+		t = find(taskid);
+		if(!t)
+			return "Not found.";
+		return t;
+	}
+
+	stop_task(taskid) {
+		stops.push_back(taskid);
+		return true;
+	}
+
+	update_task(taskid, message) {
+		updates.push_back([taskid = taskid, message = message]);
+		return true;
+	}
+
+	notify_user(message) {
+		notes.push_back(message);
+	}
+
+	add_task_finished_listener(cb) {
+		listeners.push_back(cb);
+	}
+
+	background_capacity() {
+		return [workers = workers, busy = busy, interactive_idle_secs = idle];
+	}
+
+	finish(taskid, state, report) {
+		t = find(taskid);
+		if(!t)
+			return false;
+		t.state = state;
+		t.report = report;
+		for(cb : listeners)
+			cb(t);
+		return true;
+	}
+
+	open_tasks() {
+		n = 0;
+		for(t : tasks) {
+			if(t.state == "research" || t.state == "implement")
+				n++;
+		}
+		return n;
+	}
+}
+
+windowed_data(stop_policy = None, grace = None) {
+	data = [title = "Window end test", schedule = [type = "windowed", days = "daily", start = "22:00", end = "23:00", timezone = "UTC"]];
+	if(stop_policy && grace)
+		data.policy = [stop_policy = stop_policy, checkpoint_grace = grace];
+	if(stop_policy && !grace)
+		data.policy = [stop_policy = stop_policy];
+	if(!stop_policy && grace)
+		data.policy = [checkpoint_grace = grace];
+	return data;
+}
+
+make_space(name) {
+	root = BASE + "/" + name;
+	sp = GoalSpace(root);
+	sp.init(TEMPLATE);
+	return sp;
+}
+
+setup_run(name, stop_policy = None, grace = None) {
+	sp = make_space(name);
+	wr = sp.write_goal(name, windowed_data(stop_policy, grace), "Work.", "active");
+	clk = FakeClock();
+	clk.t = W_START + 5;
+	host = FakeHost();
+	sch = GoalScheduler(sp, host, [notify = true]);
+	sch.clock = [clk]() { return clk.t; };
+	sch.tick();
+	return [space = sp, clock = clk, host = host, scheduler = sch, goal = name, write = wr];
+}
+
+activation_for(sch, goal) {
+	found = None;
+	for(k, a : sch.ledger.data.activations) {
+		if(a.goal == goal)
+			found = a;
+	}
+	return found;
+}
+
+count_events(sch, kind, goal) {
+	n = 0;
+	for(e : sch.ledger.data.events) {
+		if(e.kind == kind && e.goal == goal)
+			n++;
+	}
+	return n;
+}
+
+count_notes(host, needle) {
+	n = 0;
+	for(m : host.notes) {
+		if(std.string(m).contains(needle))
+			n++;
+	}
+	return n;
+}
+
+std.print("goal_window_end_blind_test\n");
+
+// ═════════════════════════════════════════════════════════════════════════════
+section("checkpoint: default stop policy");
+
+cp = setup_run("checkpoint-default", None, "5m");
+host = cp.host;
+sch = cp.scheduler;
+clk = cp.clock;
+goal = cp.goal;
+taskid = host.tasks.size() ? host.tasks[0].taskid : None;
+
+check("checkpoint default dispatches one open run at the window start",
+	host.tasks.size() == 1 && host.tasks[0].state == "research",
+	std.string([tasks = host.tasks.size(), state = host.tasks.size() ? host.tasks[0].state : "none"]));
+
+notes_before = host.notes.size();
+updates_before = host.updates.size();
+stops_before = host.stops.size();
+tasks_before = host.tasks.size();
+
+clk.t = W_END + 1;
+sch.tick();
+
+end_note = host.notes.size() ? host.notes[host.notes.size() - 1] : "";
+check("window end sends exactly one owner notification that the work window ran out and the task will finish gracefully",
+	host.notes.size() - notes_before == 1 &&
+	end_note.contains("work window has run out") &&
+	end_note.contains("finish gracefully"),
+	std.string(host.notes));
+
+check("checkpoint default does not hard-stop the running task at the window end",
+	host.stops.size() == stops_before,
+	std.string(host.stops));
+
+check("checkpoint sends exactly one update_task at the window end for the open task",
+	host.updates.size() - updates_before == 1 &&
+	host.updates[host.updates.size() - 1].taskid == taskid,
+	std.string(host.updates));
+
+msg = host.updates.size() ? host.updates[host.updates.size() - 1].message : "";
+check("checkpoint message asks for progress, plan/notes updates, graceful finalization and no new work",
+	msg.contains("run out") &&
+	(msg.contains("save") || msg.contains("Save")) &&
+	msg.contains("progress") &&
+	msg.contains("plan") &&
+	msg.contains("notes") &&
+	(msg.contains("finalize gracefully") || msg.contains("finish gracefully")) &&
+	(msg.contains("not start") || msg.contains("anything new")),
+	msg);
+
+act = activation_for(sch, goal);
+check("the checkpoint run remains open as checkpoint until it settles",
+	act && act.runs.size() == 1 && act.runs[0].state == "checkpoint" &&
+	act.state != "done" && act.state != "failed",
+	std.string([state = act ? act.state : "none", runs = act ? act.runs.size() : 0, run_state = act && act.runs.size() == 1 ? act.runs[0].state : "none"]));
+
+check("no new run is dispatched at the window end",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+notes_after = host.notes.size();
+updates_after = host.updates.size();
+sch.tick();
+check("repeated tick at the same window end does not duplicate the notification or checkpoint update",
+	host.notes.size() == notes_after &&
+	host.updates.size() == updates_after &&
+	host.stops.size() == stops_before &&
+	host.tasks.size() == tasks_before,
+	std.string([notes = host.notes.size(), updates = host.updates.size(), stops = host.stops.size(), tasks = host.tasks.size()]));
+
+clk.t = W_END + 1 + GRACE + 1;
+sch.tick();
+
+act = activation_for(sch, goal);
+check("after checkpoint_grace the run is still checkpoint and gets one gentle finish-now reminder without a stop",
+	act && act.runs.size() == 1 && act.runs[0].state == "checkpoint" &&
+	host.updates.size() == updates_after + 1 &&
+	host.updates[host.updates.size() - 1].taskid == taskid &&
+	(host.updates[host.updates.size() - 1].message.contains("Finish now") ||
+	 host.updates[host.updates.size() - 1].message.contains("finish now")) &&
+	host.stops.size() == stops_before &&
+	host.tasks.size() == tasks_before,
+	std.string([updates = host.updates.size(), stops = host.stops.size(), tasks = host.tasks.size(), run_state = act && act.runs.size() == 1 ? act.runs[0].state : "none"]));
+
+check("checkpoint_grace_over is logged once",
+	count_events(sch, "checkpoint_grace_over", goal) == 1,
+	std.string(count_events(sch, "checkpoint_grace_over", goal)));
+
+updates_grace = host.updates.size();
+sch.tick();
+check("the grace reminder does not repeat on later ticks",
+	host.updates.size() == updates_grace &&
+	host.stops.size() == stops_before &&
+	host.tasks.size() == tasks_before &&
+	count_events(sch, "checkpoint_grace_over", goal) == 1,
+	std.string([updates = host.updates.size(), stops = host.stops.size(), tasks = host.tasks.size(), events = count_events(sch, "checkpoint_grace_over", goal)]));
+
+host.finish(taskid, "finished", "done");
+clk.t += 30;
+sch.tick();
+act = activation_for(sch, goal);
+
+check("a normal finish after the window end is counted as success and the activation becomes done",
+	act && act.state == "done",
+	std.string([state = act ? act.state : "none", runs = act ? act.runs.size() : 0]));
+
+check("no new run is dispatched after the window has ended",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+// ═════════════════════════════════════════════════════════════════════════════
+section("cancel stop policy");
+
+cn = setup_run("cancel-policy", "cancel", None);
+host = cn.host;
+sch = cn.scheduler;
+clk = cn.clock;
+goal = cn.goal;
+taskid = host.tasks.size() ? host.tasks[0].taskid : None;
+
+check("cancel goal dispatches one open run at the window start",
+	host.tasks.size() == 1 && host.tasks[0].state == "research",
+	std.string([tasks = host.tasks.size(), state = host.tasks.size() ? host.tasks[0].state : "none"]));
+
+notes_before = host.notes.size();
+updates_before = host.updates.size();
+stops_before = host.stops.size();
+tasks_before = host.tasks.size();
+
+clk.t = W_END + 1;
+sch.tick();
+
+end_note = host.notes.size() ? host.notes[host.notes.size() - 1] : "";
+check("cancel window end sends exactly one owner notification naming the cancel policy",
+	host.notes.size() - notes_before == 1 &&
+	end_note.contains("work window has run out") &&
+	end_note.contains("cancel"),
+	std.string(host.notes));
+
+check("cancel calls stop_task exactly once at the window end",
+	host.stops.size() == stops_before + 1 &&
+	host.stops[host.stops.size() - 1] == taskid,
+	std.string(host.stops));
+
+check("cancel calls no update_task at the window end",
+	host.updates.size() == updates_before,
+	std.string(host.updates));
+
+check("no new run is dispatched at the cancel window end",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+notes_after = host.notes.size();
+stops_after = host.stops.size();
+sch.tick();
+check("repeated tick at the same window end does not duplicate the cancel notification or stop",
+	host.notes.size() == notes_after &&
+	host.stops.size() == stops_after &&
+	host.tasks.size() == tasks_before,
+	std.string([notes = host.notes.size(), stops = host.stops.size(), tasks = host.tasks.size()]));
+
+host.finish(taskid, "stopped", "");
+clk.t += 30;
+sch.tick();
+act = activation_for(sch, goal);
+
+check("a stopped run after the requested window-end stop is not a failure",
+	act && act.state != "failed" &&
+	act.runs.size() == 1 && act.runs[0].state == "stopped",
+	std.string([state = act ? act.state : "none", run_state = act && act.runs.size() == 1 ? act.runs[0].state : "none"]));
+
+check("a stopped run after the requested stop is not retried",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+// ═════════════════════════════════════════════════════════════════════════════
+section("drain stop policy");
+
+dr = setup_run("drain-policy", "drain", None);
+host = dr.host;
+sch = dr.scheduler;
+clk = dr.clock;
+goal = dr.goal;
+taskid = host.tasks.size() ? host.tasks[0].taskid : None;
+
+check("drain goal dispatches one open run at the window start",
+	host.tasks.size() == 1 && host.tasks[0].state == "research",
+	std.string([tasks = host.tasks.size(), state = host.tasks.size() ? host.tasks[0].state : "none"]));
+
+notes_before = host.notes.size();
+updates_before = host.updates.size();
+stops_before = host.stops.size();
+tasks_before = host.tasks.size();
+
+clk.t = W_END + 1;
+sch.tick();
+
+end_note = host.notes.size() ? host.notes[host.notes.size() - 1] : "";
+check("drain window end sends exactly one owner notification that the run will finish on its own",
+	host.notes.size() - notes_before == 1 &&
+	end_note.contains("work window has run out") &&
+	end_note.contains("finish on its own"),
+	std.string(host.notes));
+
+check("drain sends no update_task at the window end",
+	host.updates.size() == updates_before,
+	std.string(host.updates));
+
+check("drain sends no stop_task at the window end",
+	host.stops.size() == stops_before,
+	std.string(host.stops));
+
+check("no new run is dispatched at the drain window end",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+notes_after = host.notes.size();
+sch.tick();
+check("repeated tick at the same window end does not duplicate the drain notification",
+	host.notes.size() == notes_after &&
+	host.updates.size() == updates_before &&
+	host.stops.size() == stops_before &&
+	host.tasks.size() == tasks_before,
+	std.string([notes = host.notes.size(), updates = host.updates.size(), stops = host.stops.size(), tasks = host.tasks.size()]));
+
+host.finish(taskid, "finished", "done");
+clk.t += 30;
+sch.tick();
+act = activation_for(sch, goal);
+
+check("a drain run finishing normally after the window end is counted as success",
+	act && act.state == "done",
+	std.string([state = act ? act.state : "none", runs = act ? act.runs.size() : 0]));
+
+check("no new run is dispatched after the drain window ended",
+	host.tasks.size() == tasks_before,
+	std.string(host.tasks.size()));
+
+// ═════════════════════════════════════════════════════════════════════════════
+
+fileio.remove(BASE);
+
+std.print("\n ", passed, " passed, ", failed, " failed\n");
+
+if(failed == 0)
+	std.print("\nALL PASSED\n");
+else
+	std.exitprocess(1);

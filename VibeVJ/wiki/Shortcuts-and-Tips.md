@@ -34,6 +34,8 @@ All keys and mouse or touch gestures of VibeVJ on one page. A key works on the p
 | Enter / Esc | While typing a value | Enter sets the value, Esc keeps the old one. |
 | Enter / Esc | A dialog that asks for a name | Enter confirms it, Esc cancels it. You can type at once, the field has the focus. |
 | Esc | The *Settings* or *Help* window | Closes the window. All values stay. |
+| Esc | A list or a menu that is open | Closes it, and only it: the window behind stays open. |
+| Esc | An output that covers the display VibeVJ is on | Closes the output. On a projector Esc does nothing. See [Show the picture on a display](Output-and-Devices.md#show-the-picture-on-a-display-or-projector). |
 | Esc | A tooltip that is locked | Closes it. |
 | Esc | While you drag something (an asset, a view, generators, a clip) | Cancels the drag: nothing is dropped. |
 
@@ -45,7 +47,8 @@ All keys and mouse or touch gestures of VibeVJ on one page. A key works on the p
 - Undo, redo and the keys for areas are off in [show mode](Timeline.md#show-mode).
 - Ctrl + K, Ctrl + S, Ctrl + B, Ctrl + L, Space, Shift + Space and T work everywhere, also in show mode, but not while you type: a text field, a
   value you type, the code editor (there Ctrl + S saves the code) and the mapping editors keep their keys. After a click
-  on a button or a slider they work at once.
+  on a button or a slider they work at once. They also work in an output window, for example after a click on the picture
+  on the second screen.
 
 ### On a Mac
 
@@ -73,7 +76,7 @@ Press **Ctrl + K** and type a few letters of what you want. The list shows what 
 
 | Kind | On the right | Enter |
 |---|---|---|
-| Actions | Their key (Ctrl+S) or where they are | Runs it: Save, Blackout, Play / pause, Split right, Settings, Help, Log, … |
+| Actions | Their key (Ctrl+S) or where they are | Runs it: Save, Blackout, Play / pause, Split right, Settings, Help, Log, … *Picture to a display or projector* leads to the list of the displays, *Your first show, step by step* opens the guide. |
 | Assets | *Add* and the folder | Puts the generator, shader, view, picture, video or preset into the area the mouse is in, like a drop: an empty area takes it, a full one gets it as a tab. Undo takes it back. |
 | Projects, templates | *Open project*, *New project from template* | Opens it. |
 | Wiki pages | *Wiki* | Opens the [Help window](The-Screen.md#the-help-window) at that page. |
@@ -138,6 +141,7 @@ More in [Linking](Linking.md).
 | Click a clip picture | Starts the clip. |
 | Hold a clip picture (*Trigger* = *Hold*) | Plays the clip while held, then goes back. |
 | Click the name tag of a clip | Selects the clip and shows its settings. Again: deselects it. |
+| Right click on a clip | Its [menu](Clipview.md#right-click-on-a-clip-or-a-layer): *Start*, *Rename…*, *Duplicate*, *Delete* and more. On the picture of a layer: the menu of the layer. |
 | Drag a clip by its name tag | Moves it to another cell. |
 | Ctrl while dropping a clip | Copies it instead of moving it. |
 | Drag an asset onto a clip | Stacks it onto that clip as an effect. |

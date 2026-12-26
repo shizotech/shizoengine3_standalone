@@ -23,7 +23,7 @@ start.
 
 | Source | What it uses | Line under *Source* |
 |---|---|---|
-| *Sound card* | The standard recording input of your computer (line-in, microphone, audio interface). Choose that input in the sound settings of your system; VibeVJ has no device list of its own. | "Sound card" |
+| *Sound card* | The standard recording input of your computer (line-in, microphone, audio interface). Choose that input in the sound settings of your system; VibeVJ has no device list of its own. | "Sound card", or "No recording input: …" when the system has none. An input plugged in later is taken within half a minute. |
 | *DJ Watch (USB)* | The microphone or line-in of DJ Watch (the ESP32 box in the DJ network, formerly prolink-bridge) on USB. It shares the USB connection with the [Prolink generators](Output-and-Devices.md#prolink-cdjs). | "DJ Watch USB: … kHz" while audio comes in |
 | *DJ Watch (network)* | The same audio from a relay ESP32 in your network, over ShizoNet. | "DJ Watch relay: … kHz" or "DJ Watch listener via relay: … kHz" |
 | *Video clips* | The sound of the [video clips](Video.md#sound-for-the-audio-analysis) with *Options* › *Audio analysis* on, mixed. They need not play through the speakers. | "Video clips: 1 clip in the analysis" |

@@ -8,16 +8,14 @@
 // so text and graphics always match. Texture layout per deck: see modules/shzmodule_prolink/README.md.
 //
 // The view is content (Shizo UI principle 1): waveforms, beat grid, cues, loops and phrases keep the colours of the
-// STYLE. Its chrome (background, panels, lanes, the state stripe) uses the Shizo UI tokens below in both styles. The
+// STYLE. Its chrome (background, panels, lanes) uses the Shizo UI tokens below in both styles. The
 // artwork is drawn here where the overlay laid it out (artr*); the live ring and badges are drawn by the overlay.
 
 // Shizo UI tokens (design/tokens.json, version 0.3.0). The overlay in __init__.shio uses the same values (UI_*).
 const vec3 UI_CANVAS  = vec3(11.0, 11.0, 12.0) / 255.0;    // canvas: behind everything, gaps between panels and lanes
 const vec3 UI_FIELD   = vec3(14.0, 14.0, 15.0) / 255.0;    // field: behind the waveforms (lanes, previews)
 const vec3 UI_SURFACE = vec3(19.0, 19.0, 20.0) / 255.0;    // surface: deck panels, info columns, history column
-const vec3 UI_CONTROL = vec3(37.0, 37.0, 40.0) / 255.0;    // control: stripe of a deck that is neither on air nor master
-const vec3 UI_TEXT    = vec3(237.0, 237.0, 237.0) / 255.0; // text: stripe of the tempo master, progress line
-const vec3 UI_LIVE    = vec3(63.0, 207.0, 142.0) / 255.0;  // live (= on): stripe of a deck that is on air
+const vec3 UI_TEXT    = vec3(237.0, 237.0, 237.0) / 255.0; // text: progress line
 const vec4 UI_LINE    = vec4(1.0, 1.0, 1.0, 0.07);         // line: white 7 %, bar lines through the lane
 
 // Up to six decks (CDJ-3000 / Pro DJ Link players 1-6). GLSL 330 indexes samplers only with constants: one sampler each.
@@ -27,6 +25,7 @@ uniform sampler2D deck3;
 uniform sampler2D deck4;
 uniform sampler2D deck5;
 uniform sampler2D deck6;
+uniform sampler2D texts; // everything written: titles, times, previews' cues and phrases, history (draw_texts() in __init__.shio), premultiplied
 uniform sampler2D art1;  // artwork of the loaded track (JPEG from the player), drawn into art_rect
 uniform sampler2D art2;
 uniform sampler2D art3;
@@ -62,7 +61,6 @@ uniform float playhead; // position of the playhead in the waveform area, 0..1 (
 uniform float top;      // height of the panel row (fraction of the output), 0 = no panels
 uniform float head;     // text part of a panel (fraction of the panel height; 0.42, more in flat strips)
 uniform float info_w;   // width of the info column left of each lane (fraction of the output width)
-uniform float right_w;  // free margin right of each lane (fraction of the output width)
 uniform float pbar;     // overview bar at the bottom of each lane (fraction of the lane height), 0 = off
 uniform float hist_w;   // history column at the right (fraction of the output width), 0 = off
 uniform float pad_w;    // outer margin left and right (fraction of the output width; PAD of the height at 1920 x 1080)
@@ -76,7 +74,6 @@ uniform vec3 c_loop;
 uniform vec3 c_tick;      // beat ticks
 uniform vec3 c_down;      // downbeat ticks
 uniform float radius;     // corner radius of panels, lanes and the history column (pixels; radius.window = 4 px at 1080)
-uniform float stripe;     // width of the state stripe left of panels and lanes (line widths)
 
 const float GAP  = 0.012;  // between panels/lanes (fraction of the output height)
 const float PAD  = 0.006;  // outer margin top and bottom (left and right: pad_w)
@@ -182,14 +179,6 @@ vec4 detail_sample(int d, float col, float cols_per_px, int count)
 	vec4 p0 = a >= 0 && a < count ? detail_px(d, a) : vec4(0.0);
 	vec4 p1 = a + 1 >= 0 && a + 1 < count ? detail_px(d, a + 1) : vec4(0.0);
 	return mix(p0, p1, c - float(a));
-}
-
-// State stripe left of panels and lanes: tempo master = light, else live = live green, else quiet. Master first, so
-// the master stays visible when several channels are open (a live deck also gets the live ring and the Live badge of
-// the overlay). The colour is not the only signal: the overlay writes "Live" and "Master".
-vec3 stripe_color(vec4 pl)
-{
-	return pl.z > 0.5 ? UI_TEXT : pl.w > 0.5 ? UI_LIVE : UI_CONTROL;
 }
 
 // Inside a rectangle of `size` with rounded corners (radius r)? p from its top left corner
@@ -304,13 +293,17 @@ vec3 draw_preview(int d, vec2 p, vec2 size, vec3 base)
 // Panel of the panel row: text part on top (drawn by the generator), preview below
 vec3 draw_panel(int d, vec2 p, vec2 size)
 {
-	vec4 pl = play(d);
 	float hy = size.y * head;
-	if (p.x < stripe * LW)
-		return stripe_color(pl);
 	if (p.y < hy || d < 0)
 		return PANEL;
 	return draw_preview(d, vec2(p.x, p.y - hy), vec2(size.x, size.y - hy), UI_FIELD);
+}
+
+// The picture with the texts on top (their texture has premultiplied colours)
+void put(vec3 color)
+{
+	vec4 t = texture(texts, v_uv);
+	fragColor = vec4(t.rgb + color * (1.0 - t.a), 1.0);
 }
 
 void main()
@@ -335,7 +328,7 @@ void main()
 		vec2 p = px - vec2(res.x - pad_x - cw, pad_y);
 		if (p.x >= 0.0 && p.y >= 0.0 && p.x < cw && p.y < res.y - 2.0 * pad_y)
 		{
-			fragColor = vec4(inside(p, vec2(cw, res.y - 2.0 * pad_y), R) ? PANEL : BG, 1.0);
+			put(inside(p, vec2(cw, res.y - 2.0 * pad_y), R) ? PANEL : BG);
 			return;
 		}
 	}
@@ -362,7 +355,6 @@ void main()
 	float y0 = top > 0.0 ? top * res.y + gap : pad_y;
 	float lh = (res.y - pad_y - y0 - float(n - 1) * gap) / float(n);
 	float iw = info_w * res.x;
-	float rw = right_w * res.x;
 	for (int i = 0; i < n; i++)
 	{
 		vec2 p = px - vec2(pad_x, y0 + float(i) * (lh + gap));
@@ -372,22 +364,15 @@ void main()
 		int d = lane_deck(i);
 		vec4 pl = d < 0 ? vec4(0.0) : play(d);
 
-		// Info column (texts by the generator) with the deck's state stripe on the left
+		// Info column (texts by the generator)
 		if (p.x < iw)
 		{
 			if (inside(p, vec2(iw, lh), R))
-				color = p.x < stripe * LW ? stripe_color(pl) : PANEL;
+				color = PANEL;
 			continue;
 		}
-		// Free margin right (pitch in the panel layout)
-		if (p.x >= lw - rw)
-		{
-			color = BG;
-			continue;
-		}
-
 		vec2 q = vec2(p.x - iw - gap * 0.5, p.y);
-		vec2 size = vec2(lw - rw - iw - gap * 0.5, lh);
+		vec2 size = vec2(lw - iw - gap * 0.5, lh);
 		if (q.x < 0.0 || !inside(q, size, R))
 		{
 			color = BG;
@@ -431,5 +416,5 @@ void main()
 			color = art_texel(d, p / r.zw);
 	}
 
-	fragColor = vec4(color, 1.0);
+	put(color);
 }

@@ -26,6 +26,7 @@ A model on the stage comes from a 3D model file in `assets/Stage` (subfolders ar
 
 - A file from somewhere else: paste its path into *Path of a model file* on the left and click *Import*. It is copied
   into `assets/Stage` (an OBJ with its `.mtl`) and put on the stage.
+- A model from a project of the L300 app: [Files from the L300 app](Assets.md#files-from-the-l300-app).
 - A model is read once, in the background: a big one shows a moment later. *Reading* in the status at the top right
   counts the ones still being read; a file that cannot be read is red in the list, its reason in its tooltip and in the
   inspector.
@@ -215,8 +216,8 @@ will be, next to the rig and the decoration.
    common) and *Panel px* (its pixels: P3.9 on 0.5 m is 128 × 128). *Size* says how big the wall is and how many pixels
    its picture needs (the size of the output you send to it, and its aspect). *Screen / monitor* takes its width and
    height in metres.
-3. *Picture*: what it shows. The list has every picture whose **video router** is on (a shader, video or output:
-   *Outputs* › *Video router* › *Enable router*), by its name. Pick the one that goes to the real wall.
+3. *Picture*: what it shows. The list has every picture that runs (the Clipview, shaders, videos) and the outputs of
+   MapLab whose *Video router* is on, by its name. Pick the one that goes to the real wall.
 4. The picture shows with [Simulation](#simulation) on (it is drawn again every frame then); off, the wall is dark.
    *Brightness* makes it brighter or darker here only.
 
@@ -231,7 +232,8 @@ A scan of the room you play in (its floor, the walls, what stands there) is the 
 trusses, the decoration, the LED walls and the lamps stand where they will stand, and you see whether they fit. VibeVJ
 shows scans made as **Gaussian splats**, as phone and desktop apps make them from a video or photos of the room
 (Scaniverse, Polycam, Luma, Postshot, and other 3D Gaussian splatting tools): export a `.ply` (or a `.splat`) and put it
-into `assets/Stage`. A plain point cloud `.ply` (points with colours) works too.
+into `assets/Stage`. A plain point cloud `.ply` (points with colours) works too. VibeVJ can also make the scan itself
+from a film of the room you take with a phone: [Scan the venue with a phone](#scan-the-venue-with-a-phone).
 
 1. Add the file as any model (double-click, or drag it into the 3D view). A scan comes in a frame of its own: often
    standing on its side, its floor anywhere, in a size that is not metres.
@@ -249,6 +251,65 @@ into `assets/Stage`. A plain point cloud `.ply` (points with colours) works too.
   above); 0 shows everything.
 - A scan is drawn as it was seen from every side (the colour of each splat without its changes with the angle). It is
   not lit by the lamps and lets no light through.
+
+## Scan the venue with a phone
+
+![The page Scan of the Web remote window: Phones can send scans, the QR code of the scan page, the scan tools, the scans](media/stage-scan-window.png)
+
+You film the room with a phone, VibeVJ makes the scan from the film and puts it on the stage. Nothing has to be
+installed on the phone: it is a page of the [web remote](Web-Remote.md).
+
+1. In the Stage menu: *Add* › *Scan with a phone…*. The window *Web remote* opens on its page *Scan*.
+2. Switch the [web remote](Web-Remote.md#turn-it-on) on if it is off, then *Phones can send scans*.
+3. The first time: *Install the scan tools…*. VibeVJ downloads two free programs once (about 150 MB): COLMAP, which
+   finds where the camera was for each picture, and Brush, which makes the splats on the graphics card. A finished scan
+   of a scanner app needs neither.
+4. Scan the QR code with the camera of the phone (same network). The page *Scan the venue* opens and pairs itself.
+5. Give the scan a name, pick the *Quality* and tap **Film the room**. The camera of the phone opens: film, stop, and
+   use the video. The page takes the pictures out of the video and sends them (keep it open until it says so).
+6. VibeVJ builds the scan: the window and the phone show how far it is. This takes from a few minutes to half an hour,
+   by the computer, the graphics card and the *Quality*. Then the scan stands on the stage.
+
+![The scan page on a phone: the name, the quality, Film the room, photos or a video from the phone, a finished scan](media/stage-scan-phone.png)
+
+How to film:
+
+- Walk slowly once around the room, one to two minutes, the phone upright in front of your chest. Look into the room,
+  at what should be in the scan, and keep the floor in the picture.
+- Turn slowly. Do not stand on one spot and pan around: the scan needs the room seen from different places.
+- Switch the light on. People who move, mirrors, glass and bare white walls do not scan; a room with things in it does.
+
+What else the page takes:
+
+- *Photos or a video from the phone*: a video you took before, or photos (40 and more, each showing much of what the
+  one before showed).
+- *A finished scan (.ply, .splat)*: the export of a scanner app on the phone. It goes onto the stage at once.
+- Where the browser of the phone gives a page the camera (only on a secure address, `https://`), the first button is
+  *Film the room here*: the pictures are taken while you film, in the page. On the usual address of the web remote the
+  camera app of the phone films, which is as good.
+
+What you get:
+
+- The scan comes with its floor at height 0, upright, its long side along x, its middle at the origin, and in metres.
+  The size is an estimate: VibeVJ takes it that the phone was 1.5 m above the floor. Measure something you know
+  (*Measure: click 2 points*, *Scale to it*, [above](#scans-of-the-venue)) to set it exactly, and *Floor: click 3
+  points* if the floor is not level.
+- The pictures stay in `assets/Stage/Scans/<name>/images`, the scan is `assets/Stage/Scans/<name>.ply`. *Build again*
+  in the window builds it again from the pictures; *Stop* stops a build.
+- *Quality*: *Fast* for a first look, *Normal*, *Fine* (more splats, sharper, takes longer).
+- Without a graphics card Brush can use (it needs Vulkan, Metal or DirectX 12), or when it is not installed, the
+  scan is a cloud of points only: enough to see where the walls are, not a picture of the room.
+
+| What you see | What to do |
+|---|---|
+| "The pictures do not fit together" / "Only … of … pictures fit together" | Too little in the pictures that COLMAP can find again: film slower, with more light, closer to things with detail, and walk instead of panning |
+| "Scans from phones are off" on the phone | Switch on *Phones can send scans* in the window |
+| The scan waits for the scan tools | Click *Install the scan tools…* in the window; it is built after that |
+| The scan is a cloud of points | Brush did not run: the line of the scan in the window says why (hold the mouse over it) |
+| The room is too big or too small | The phone was not at 1.5 m: *Measure: click 2 points* and *Scale to it* |
+| The phone says "This browser cannot play the video" | Film with the camera app in its usual format (not ProRes, not slow motion), or send photos |
+
+Scans cannot be sent or built in [show mode](Timeline.md#show-mode): building one uses the graphics card.
 
 ## The open-air example
 
@@ -389,6 +450,33 @@ it, so several groups at different places make one effect in the room.
 - *Speed*, *Size*, *Colour A*, *Colour B*: like every control they can be linked (an LFO, the audio, MIDI).
 
 The masters, *Brightness* and *Test* of the LEDMapper work on these colours as on the picture's.
+
+## Save a device
+
+![The Stage menu: a hexagon panel with LEDs is selected, on the right the section Device with its name, the project, 180 LEDs on 1 strip and two of three animations picked](media/stage-device.png)
+
+A device is an object of the stage with all that makes it work: its 3D model and what hangs on it, the LEDs along it with
+their arrangement and settings, and the animations that run on it. Saved into a project of the L300 app, it can be put on
+any stage, on another computer too, and as often as you have built it.
+
+1. Connect VibeVJ with the app once ([Files from the L300 app](Assets.md#files-from-the-l300-app)). Without that the
+   section *Device* is not there.
+2. Select the object and click *Save to L300…* under *Device* in the inspector.
+3. Pick the *Project*: the list has those with a folder you may write to. The one the model came from, or one with the
+   same name, is picked already. Under *Animations* are the clips of the Clipview
+   the LEDs take their picture from. The ones that run are on; switch on what else should go along.
+4. *Save*. When the project has a device of that name, VibeVJ asks: *Replace it* puts yours in its place.
+
+In the app it lies in the project with a picture, under *Licht*. In VibeVJ it is under *Assets › L300* in the project:
+*Put on stage*.
+
+- Every copy you put on the stage goes into the LEDMapper of the first one and gets LED addresses of its own behind it.
+  Check them against your wiring, as after every change of the layout.
+- The LEDs keep their node by its address. On another computer, or with other hardware, pick the node anew in the
+  LEDMapper (step 3, *Node*).
+- Shaders, pictures and videos of the animations that are your own go along; what comes with VibeVJ does not, it is there
+  already. When something is missing on the other computer, the panel says what.
+- Devices can also be saved to a file and loaded from one, by the AI chat or any MCP client.
 
 ## Materials
 

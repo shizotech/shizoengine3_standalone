@@ -37,7 +37,8 @@ play, and when something goes wrong. Each step links to the page that says more.
    [A MIDI controller does not react](Troubleshooting.md#a-midi-controller-does-not-react).
 5. **Run it once:** start every column, every cue, the blackout and back. Press **Ctrl + Shift + P**: the frames per
    second should stay at the target. See [The output stutters](Troubleshooting.md#the-output-stutters).
-6. **Save** (Ctrl + S). Show mode has no autosave, so this is the state you come back to.
+6. **Look at the [Show view](Show-View.md)**: no yellow card, and the list at the bottom right is green.
+7. **Save** (Ctrl + S). Show mode has no autosave, so this is the state you come back to.
 
 ## The phone as a remote
 
@@ -75,7 +76,8 @@ To leave show mode, **hold** the lock (or Ctrl + L) for half a second, then let 
 ## After the show
 
 1. Hold Ctrl + L to leave show mode.
-2. *Exit* in the *Projects* tab (or the close button of the window) saves the project and closes VibeVJ.
+2. *Exit* in the *Projects* tab (or the close button of the window) closes VibeVJ. When you changed something during the show, it asks
+   whether to save it.
 
 ## What you learned
 

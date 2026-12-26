@@ -56,7 +56,7 @@ The same rule is why VibeVJ's `#include "src/defs.shio"` paths and its `assets/`
 The entire program is built on one universal building block: the **generator**.
 
 - A generator is a self-contained visual/logic unit that the engine loads, wraps in its own window, and manages end-to-end.
-- Every visual effect, audio source, network input, output configuration, and utility is a generator. There is no separate "effect" vs. "generator" distinction — they are all the same primitive.
+- Every visual effect, audio source, network input, output configuration, and utility is a generator. There is no separate "effect" vs. "generator" distinction — they all implement the same generator module contract: a class asset derives from `GeneratorModule`, an old asset is wrapped in `LegacyModule` (#202).
 
 ### The generator class
 
@@ -67,9 +67,10 @@ The base generator class lives in:
 This class is a **universal wrapper** for any generator. When instantiated it:
 - Creates a nanoGUI `window` + a `matrixnode` for the generator's UI.
 - Provides the **power** button (`active_btn`, MIDI control ID `ACT`) that gates whether the generator runs.
-- Provides the **⋯ menu** (*Copy settings*, *Paste settings*, *Save preset…*, *Reload module*, *Hide header (E)*), the **collapse chevron** (top left), the **link** button (*Always draw links*) next to power, and on the right **minimize** (collapse), **maximize** and **close** in the Windows order.
+- Provides the **⋯ menu** (*Copy settings*, *Paste settings*, *Save preset…*, *Reload module*, *Hide header (E)*), the **collapse chevron** (top left), the **link** button (*Always draw links*) next to power, and on the right **maximize** and **close**; the header has no separate minimize button.
 - Handles **state save/load** (`save_state` / `load_state`) including window position, size, big/collapse state, and per-generator data.
 - Detects the asset's **file extension**, then loads the matching **extension-specific loader** from `engine/generators/extensions/<ext>/__init__.shio` and calls its `load_extension(generator)` entry point.
+- Loads the module (the asset module, or a loader module such as `shader_loader.shio`) into a `std.module()`. A **class asset** exports `create(generator, node)` and returns a `GeneratorModule`; the engine checks the contract by method names, calls `build(generator, node)` and the hooks named by `hooks()`. A **legacy asset** optionally exports `entry` and the optional old functions; the engine wraps the module in `LegacyModule`. See `engine/contracts/` (#202).
 
 ### Extension loaders
 
@@ -78,15 +79,19 @@ Generators get their actual behavior from a **loader** selected by file extensio
 ```
 engine/generators/extensions/
 ├── asset/__init__.shio    # Loads a .asset directory (src/__init__.shio)
+├── ffgl/__init__.shio     # Loads FFGL plugins (.dll, .bundle, .so) + ffgl_loader.shio
 ├── glsl/__init__.shio     # Loads a .glsl directory (src/__init__.glsl) + shader_loader.shio
+├── native/__init__.shio   # Loads native assets (src/__init__.native) + native_loader.shio
+├── py/__init__.shio       # Loads Python assets (.py) + py_generator.shio
 ├── png/__init__.shio      # Loads a .png image generator + image_module.shio
 ├── txt/__init__.shio      # Loads a .txt text generator + text_module.shio
 └── video/__init__.shio    # Loads video files (.mp4, .mov, .mkv, ...) + video_module.shio
 ```
 
-Each `__init__.shio` **must** export a `load_extension(generator)` entry point that builds the generator's control widgets into `generator.node`. Optional exports:
-- `save_state()` / `load_state(state.data)` — per-generator data persistence.
-- `dispatcher` — a callback `dispatcher(generator, cmd, value)` that the ACT button and other dispatches route through.
+Each `__init__.shio` **must** export a `load_extension(generator)` entry point that loads the module. For a legacy asset it runs its entry if present (`entry(generator, node)`, `entry(generator, node, path)` for `glsl`/`py`, `native_entry(...)` for `native`, `ffgl_entry(...)` for `ffgl`) and builds the controls into `generator.node`; for a class asset it sets `generator.impl = create(generator, node)`. `generatoritem.attach_module()` checks the contract and calls `build(generator, node)` for a class asset, and wraps a legacy module in `LegacyModule` without contract/build. The engine calls `generator.impl` in both cases: the class object returned by `create`, or a `LegacyModule` around `generator.module`; `LegacyModule` forwards to the module's optional functions:
+
+- A **class asset** exports `create(generator, node)` and returns an object of `GeneratorModule` (`engine/contracts/generator_module.shio`): the engine checks the contract by method names, calls `build(generator, node)` and the hooks named by `hooks()`. The mixins `VideoIO`, `Transitionable`, `ItemStack` and `TimelineClip` provide command methods.
+- A **legacy asset** optionally exports `entry` (the loader calls `entry(generator, node)` for `asset`/`png`/`txt`/`video` if present, `entry(generator, node, path)` for `glsl`/`py`, `native_entry(...)` for `native` and `ffgl_entry(...)` for `ffgl`) and optional `save_state()` / `load_state(state)` / `save_view()` / `load_view(view)` / `dispatcher(generator, cmd, value)` / `on_free()`; the engine wraps the module in `LegacyModule` (`engine/contracts/legacy_module.shio`). `update` / `update_pre` / `update_post` are still run by the loader.
 
 ### How a generator works end-to-end
 
@@ -94,19 +99,23 @@ Each `__init__.shio` **must** export a `load_extension(generator)` entry point t
    - `sinegenerator.asset -> src -> __init__.shio`
    - `shader.glsl -> src -> __init__.glsl`
 2. **Extension auto-detection** — `generatoritem.shio` inspects the path:
-   - With an explicit file extension (`.png`, `.txt`, `.glsl`, `.preset`, etc.) it uses that.
-   - Without a file extension, it checks `path/src/__init__.shio` (=> `asset`) or `path/src/__init__.glsl` (=> `glsl`).
-3. **Loader lookup** — the class loads `engine/generators/extensions/<ext>/__init__.shio` into a `std.module()` and calls `load_extension(this)`, which populates the generator's UI and behavior.
-4. **Window wrapping** — `generatoritem.shio` wraps the generator in a movable/resizable nanoGUI window with the header controls (chevron, power, link, ⋯ menu, minimize/maximize/close) and full state save/load.
+   - With an explicit file extension (`.png`, `.txt`, `.glsl`, `.py`, `.dll`, `.bundle`, `.so`, etc.) it uses that. `.preset` is not a loader: it is a saved-state file whose parent asset folder is resolved first, then that asset's extension chooses the loader.
+   - Without a file extension, it checks `path/src/__init__.shio` (=> `asset`), `path/src/__init__.glsl` (=> `glsl`) or `path/src/__init__.native` (=> `native`).
+3. **Loader lookup** — `generatoritem.shio` loads `engine/generators/extensions/<ext>/__init__.shio` into a `std.module()` and calls `load_extension(this)`. The loader loads the module (the asset or a loader module such as `shader_loader.shio`), runs its entry if present (building controls) or sets `generator.impl` from a class asset's `create`; `generatoritem.attach_module()` then calls `build` for a class asset or wraps the legacy module.
+4. **Window wrapping** — `generatoritem.shio` wraps the generator in a movable/resizable nanoGUI window with the header controls (chevron, power, link, ⋯ menu, maximize/close) and full state save/load.
 
 ### How to add a new generator
 
 1. **Create the asset directory** with the correct extension, e.g. `assets/Generators/<Category>/<mymod>.asset` (or `.glsl` for shader-based generators).
 2. **Add the entry point** inside `src/`:
-   - For a ShizoScript generator: `src/__init__.shio` exporting `load_extension(generator)`.
+   - For a ShizoScript generator: `src/__init__.shio` exporting `create(generator, node)` (class asset, `GeneratorModule`) or optionally the legacy `entry(generator, area)`. The `asset` loader's `load_extension` runs it if present.
    - For a shader generator: `src/__init__.glsl`.
-3. **Ensure a matching loader exists** in `engine/generators/extensions/<ext>/__init__.shio`. The supported extensions are `asset`, `glsl`, `png`, `txt` and `video` (every video container extension maps to `video`, see `generatoritem.shio`). If you introduce a brand-new extension, a corresponding loader must be added (this touches engine code — see DO NOT CHANGE).
-4. **Implement `load_extension`** to build the control widgets into `generator.node`, and optionally `save_state`/`load_state`/`dispatcher`.
+   - For a native asset: `src/__init__.native`.
+3. **Ensure a matching loader exists** in `engine/generators/extensions/<ext>/__init__.shio`. The supported extensions are `asset`, `ffgl`, `glsl`, `native`, `py`, `png`, `txt` and `video` (every video container extension maps to `video`, see `generatoritem.shio`). If you introduce a brand-new extension, a corresponding loader must be added (this touches engine code — see DO NOT CHANGE).
+4. **Implement the asset entry**:
+   - Class asset: derive from `GeneratorModule` (`engine/contracts/generator_module.shio`), implement `build(generator, node)` (required), optionally the other contract methods, and export `create(generator, node)`.
+   - Legacy asset: optionally implement `entry(generator, area)` plus optional `update` / `update_pre` / `update_post` / `dispatcher` / `save_state` / `load_state` / `save_view` / `load_view` / `on_free`.
+   The loader's `load_extension` loads `generator.module` and runs the legacy `entry` if present, or sets `generator.impl` from `create`; `generatoritem.attach_module()` calls `build` and checks the contract for a class asset, or wraps the legacy module.
 5. **Test** with `shizoscript_syntax_checker` / `shizoscript_debugger`.
 
 See `assets/ASSET_GUIDE.MD` for the full asset authoring guide and `assets/Shaders/SHADER_GUIDE.MD` for shader authoring.
@@ -155,7 +164,11 @@ The engine wires `on_dragdrop` / `on_dragdrop_hover` handlers on each of these v
 │   │   ├── clipview.shio        # Clip view container
 │   │   ├── clipstackview.shio   # Clip stack view container
 │   │   ├── singleview.shio      # Single generator view
-│   │   └── extensions/        # Per-extension loaders (asset, glsl, png, txt, video)
+│   │   └── extensions/        # Per-extension loaders (asset, ffgl, glsl, native, py, png, txt, video)
+│   ├── contracts/            # GeneratorModule / LegacyModule contracts (#202)
+│   │   ├── generator_module.shio  # GeneratorModule + mixins VideoIO, Transitionable, ItemStack, TimelineClip
+│   │   ├── legacy_module.shio     # LegacyModule adapter for old assets
+│   │   └── contract.shio          # contract_missing / contract_error, check by method names
 │   ├── assets/              # ⚠ DO NOT CHANGE — engine-internal glue generators
 │   │   ├── composition.glsl
 │   │   ├── layerblend.glsl

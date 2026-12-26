@@ -28,14 +28,30 @@ engine/
 │       ├── glsl/
 │       │   ├── __init__.shio     # Loader for .glsl generators (src/__init__.glsl entry point)
 │       │   └── shader_loader.shio
+│       ├── ffgl/
+│       │   ├── __init__.shio      # Loader for FFGL plugins (.dll, .bundle, .so)
+│       │   ├── ffgl_loader.shio
+│       │   └── passthrough.glsl
+│       ├── native/
+│       │   ├── __init__.shio      # Loader for native assets (src/__init__.native)
+│       │   ├── native_loader.shio
+│       │   ├── native_asset.shio
+│       │   └── passthrough.glsl
 │       ├── py/                    # Loader for Python scripts (.py, #853): py_generator.shio, py_annotations.shio (#@),
 │       │                          # py_asset_runner.py (the Python side); controls through glsl/annotation_controls.shio
 │       ├── png/
 │       │   ├── __init__.shio     # Loader for .png image generators
 │       │   └── image_module.shio
-│       └── txt/
-│           ├── __init__.shio      # Loader for .txt text generators
-│           └── text_module.shio
+│       ├── txt/
+│       │   ├── __init__.shio      # Loader for .txt text generators
+│       │   └── text_module.shio
+│       └── video/
+│           ├── __init__.shio      # Loader for video files (.mp4, .mov, ...)
+│           └── video_module.shio
+├── contracts/                      # Generator module contracts (#202)
+│   ├── generator_module.shio       # GeneratorModule + mixins VideoIO, Transitionable, ItemStack, TimelineClip
+│   ├── legacy_module.shio          # LegacyModule adapter for old assets
+│   └── contract.shio               # contract_missing / contract_error, check by method names
 ├── interfaces/
 │   ├── aiinterface.shio           # AIInterface: the queries an AI agent can run on a generator
 │   ├── mcp_bridge.shio            # MCP server of the MCP tab, serves the AIInterface queries as tools
@@ -67,7 +83,11 @@ engine/
 │   │                              # groups and its shader), their LEDs in the world; drawn as glow points (stage3d_scene)
 │   ├── stage_step.shio            # STEP: converted once on a thread (uv environment + Python server) into
 │   │                              # <file>.stagemesh next to it, which stage_models.shio reads
-│   └── step_import.py/            # The converter (OpenCASCADE, cadquery-ocp): asset.json declares it for py_env.shio
+│   ├── step_import.py/            # The converter (OpenCASCADE, cadquery-ocp): asset.json declares it for py_env.shio
+│   ├── stage_scan.shio            # Scans of the venue made with a phone: the jobs that receive the pictures (or a
+│   │                              # finished .ply / .splat) from the web remote, the scan tools, the build on a thread
+│   └── scan_build.py/             # The build: COLMAP (pycolmap) places the pictures, the floor and the size are
+│                                  # found, Brush (downloaded, checked by its SHA-256) trains the Gaussian splats
 ├── menus/                         # The single-use menus of the Tools button (#975), kept when their tab closes
 │   ├── fixtures/                  # setup.menu (the fixture setup), editor.menu (the fixture editor)
 │   └── stage/                     # stage.menu: the Stage menu (#980); stage_check.shio its GUI check
@@ -79,7 +99,8 @@ engine/
 ├── webremote/                     # The web remote for phones and tablets (#359), Devices › Network › Web remote
 │   ├── webremote.shio             # Its server (webserver module): pairing, the API, Server-Sent Events, trust model
 │   ├── qrcode.shio                # A QR code encoder in script (the address with the PIN)
-│   └── www/                       # The web app: index.html, app.js, app.css, icon.svg (the only files it serves)
+│   └── www/                       # The web app: index.html, app.js, app.css, icon.svg, the cue call (cuecall.*) and
+│                                  # the scan of the venue (scan.html, scan.js, scan.css): the only files it serves
 └── processes/                     # Subprocess code (DO NOT CHANGE)
     ├── audio_process.shio         # Audio processing subprocess
     └── monitor_process.shio       # Monitor processing subprocess
@@ -199,13 +220,20 @@ Tests: `_testing/aiinterface_test.shio`, `_testing/vibevj_mcp_bridge.shio`, `_te
 - **`generators/generatoritem.shio`** — the universal generator wrapper. It wraps any
   generator asset in a nanoGUI window, wires up the header (power,
   ⋯ menu, maximize/collapse/close) and state save/load, then auto-detects the asset extension:
-  - No file extension → looks for `path/src/__init__.shio` (=> `asset`) or `path/src/__init__.glsl` (=> `glsl`).
+  - No file extension → looks for `path/src/__init__.shio` (=> `asset`), `path/src/__init__.glsl` (=> `glsl`) or `path/src/__init__.native` (=> `native`).
   - It then loads the matching extension loader from `engine/generators/extensions/<ext>/__init__.shio`.
 - **`generators/` views** — `generatorview.shio`, `clipview.shio`, `clipstackview.shio`
   and `singleview.shio` are different containers/structures for working with generators.
-- **`generators/extensions/`** — each subfolder (`asset`, `glsl`, `png`, `txt`) contains an
-  `__init__.shio` exporting a `load_extension(generator)` entry point (plus optional
-  `save_state` / `load_state` / `dispatcher`).
+- **`generators/extensions/`** — each subfolder (`asset`, `ffgl`, `glsl`, `native`, `py`, `png`, `txt`, `video`)
+  contains an `__init__.shio` exporting a `load_extension(generator)` entry point. The loader loads the
+  module (the asset or a loader module such as `shader_loader.shio`); a class asset exports `create(generator, node)`
+  and is checked against `GeneratorModule`, an old asset or loader module exports `entry` (or
+  `native_entry` / `ffgl_entry`) and the optional functions. The loader runs the entry (or sets
+  `generator.impl` from `create`), and the engine wraps old modules in `LegacyModule` for the optional
+  save/load/dispatch functions.
+- **`contracts/` (in `engine/contracts/`)** — `GeneratorModule` (with the mixins `VideoIO`, `Transitionable`, `ItemStack`,
+  `TimelineClip`), `LegacyModule` and `contract.shio` (`contract_missing` / `contract_error`). The engine
+  checks a class asset's module object by the names of its methods once at load time (#202).
 - **`migrate/`** — `PROJECT_FORMAT`, the format of projects and presets. A project folder has `project.json`
   (`format`), a preset has `format` at its top level; without it the format is 1. On load, `migrate_project_file()` /
   `migrate_preset()` bring older JSON to the current format before anything reads it, so `load_state` of the views and

@@ -1,0 +1,193 @@
+// ============================================================================
+// announce.shio — tells one web address that the web remote of this computer is on
+//
+// A web page cannot look for VibeVJ in the network. With "Announce" on (off by default, Pairing and controls…) VibeVJ
+// tells an address of the user's choice where its web remote is, so that a team app there can show "VibeVJ is running"
+// and open it. The remote itself stays in the local network (#359): only this goes out, never a control or a picture.
+//
+//   POST <address>   JSON, every WEB_REMOTE_ANNOUNCE_EVERY_MS while the web remote is on, and at once when it changed:
+//     {id: "a1b2c3…", name: "VJ-PC", project: "Summer Party", pin: "123456", on: 1,
+//      urls: ["http://192.168.1.20:13350/", "http://vj-pc.local:13350/"]}
+//   POST <address>   {id, on: 0}   when the web remote goes off
+//   The answer: 2xx is fine, 404 / 410 means the address is gone (asked again only after it was changed).
+//
+// The name with .local is the one a computer has in its own network without a server (mDNS: Windows, macOS, Linux with
+// Avahi). It stays the same when the computer gets another IP in another network.
+//
+// The address is a secret (whoever has it can announce as this computer) and the PIN goes with it, so https only
+// (http for this computer itself, for tests). Everything runs on a thread of its own: no frame waits for the internet.
+// ============================================================================
+
+WEB_REMOTE_ANNOUNCE_EVERY_MS = 60000;
+WEB_REMOTE_ANNOUNCE_RETRY_MS = 15000;
+WEB_REMOTE_ANNOUNCE_TIMEOUT_MS = 10000;
+WEB_REMOTE_ANNOUNCE_LOOK_MS = 5000;      //how often it looks whether the addresses or the project changed
+
+//What is wrong with an address to announce to, "" when nothing
+web_remote_announce_problem(url) {
+	u = std.string(url ?? "").strip();
+	if(u == "")
+		return "Paste the address first.";
+	if(u.contains(" ") || u.contains("\n"))
+		return "This is no address.";
+	if(u.starts("https://") && u.size() > 12)
+		return "";
+	if(u.starts("http://127.0.0.1:") || u.starts("http://localhost:"))
+		return "";
+	return "The address has to start with https:// (the PIN is sent to it).";
+}
+
+//The name of this computer in its own network ("vj-pc.local"), "" when it has none that works there
+web_remote_local_name(host) {
+	h = std.string(host ?? "").strip().lowercase().split(".")[0];
+	if(h == "" || h == "localhost" || h.size() > 63 || h.starts("-") || h.ends("-"))
+		return "";
+	for(i = 0; i < h.size(); i++) {
+		if(!"abcdefghijklmnopqrstuvwxyz0123456789-".contains(h.substr(i, 1)))
+			return "";
+	}
+	return h + ".local";
+}
+
+class web_remote_announcer {
+	remote = None;
+	status = "";       //for the window: what the last try said
+	host = None;       //the name of this computer, asked once
+	active = true;
+	worker = None;
+	announced = false; //the address knows that the web remote is on
+	sent = "";         //what it knows
+	sent_to = "";
+	next_try = 0;
+	next_look = 0;
+	gone = "";         //an address that answered 404
+
+	__init__(r) {
+		remote = r;
+		worker = std.thread([this]() {
+			for(this.active) {
+				try {
+					this.step();
+				}
+				catch(e) {
+					this.set_status("Announcing failed: " + e);
+				}
+				std.sleep(500);
+			}
+		});
+		worker.run();
+	}
+
+	//VibeVJ closes: say goodbye, but do not keep the user waiting
+	close() {
+		if(!active)
+			return;
+		active = false;
+		if(announced)
+			post(sent_to, [id = remote.config.announce_id, on = 0], 1500);
+		announced = false;
+	}
+
+	//Something the address should know changed (on, off, PIN, address): look at once
+	wake() {
+		next_look = 0;
+	}
+
+	set_status(text) {
+		if(text == status)
+			return;
+		status = text;
+		remote.changed();
+	}
+
+	computer() {
+		if(std.is_none(host)) {
+			host = "";
+			try {
+				host = std.string(std.system("hostname", 1, 0)).strip();
+			}
+			catch(e) {}
+		}
+		return host;
+	}
+
+	//What to tell, None while nobody else can reach the web remote
+	message() {
+		c = remote.config;
+		urls = [];
+		for(a : remote.addresses()) {
+			if(a[1] != "127.0.0.1")
+				urls.push_back("http://" + a[1] + ":" + std.string(c.port) + "/");
+		}
+		if(urls.size() == 0)
+			return None;
+		local_name = web_remote_local_name(computer());
+		if(local_name != "")
+			urls.push_back("http://" + local_name + ":" + std.string(c.port) + "/");
+		project = "";
+		try {
+			project = std.string(std.global("project").name ?? "");
+		}
+		catch(e) {}
+		return [id = c.announce_id, name = computer(), project = project, pin = c.pin, on = 1, urls = urls];
+	}
+
+	step() {
+		now = std.millis_steady();
+		if(now < next_look)
+			return;
+		next_look = now + WEB_REMOTE_ANNOUNCE_LOOK_MS;
+
+		c = remote.config;
+		url = std.string(c.announce_url).strip();
+		wanted = remote.running && c.announce && web_remote_announce_problem(url) == "";
+		if(announced && (!wanted || url != sent_to)) {
+			post(sent_to, [id = c.announce_id, on = 0], WEB_REMOTE_ANNOUNCE_TIMEOUT_MS);
+			announced = false;
+			sent = "";
+			next_try = 0;
+		}
+		if(!wanted) {
+			gone = "";
+			set_status(!c.announce ? "" : (!remote.running ? "The web remote is off." : web_remote_announce_problem(url)));
+			return;
+		}
+		if(url == gone)
+			return;
+		msg = message();
+		if(!msg) {
+			set_status("Nobody else can reach the web remote: pick a network for it.");
+			return;
+		}
+		text = msg.compact_string();
+		if(text == sent && now < next_try)
+			return;
+		if(!announced && url == sent_to && now < next_try)
+			return;
+		code = post(url, msg, WEB_REMOTE_ANNOUNCE_TIMEOUT_MS);
+		sent_to = url;
+		announced = code >= 200 && code < 300;
+		sent = announced ? text : "";
+		next_try = std.millis_steady() + (announced ? WEB_REMOTE_ANNOUNCE_EVERY_MS : WEB_REMOTE_ANNOUNCE_RETRY_MS);
+		if(announced)
+			set_status("Announced " + std.date("%H:%M") + ".");
+		else if(code == 404 || code == 410) {
+			gone = url;
+			set_status("This address does not exist any more. Paste the new one.");
+		}
+		else
+			set_status(code == 0 ? "No answer, trying again. The QR code works without it." : "The address answered with an error (" + std.string(code) + "), trying again.");
+	}
+
+	//The HTTP code, 0 without an answer
+	post(url, body, timeout_ms) {
+		try {
+			c = curl.curl();
+			r = c.request("POST", url, body.compact_string(), ["Content-Type" = "application/json", "Accept" = "application/json"], timeout_ms);
+			return r ? std.int(r.http_code ?? 0) : 0;
+		}
+		catch(e) {
+			return 0;
+		}
+	}
+}

@@ -58,9 +58,11 @@ Handshake (both nodes run the same code, every step is answered at once, timers 
 Two nodes on one network connect in a few milliseconds.
 
 A node's MAC is the same on every start: the hardware address of the network card (on Linux / macOS physical cards
-first, on Windows the first adapter), plus the port for every further node on the same machine (the first one gets
+first, on Windows through `shznet_interfaces::query()` a physical card with an IPv4 address first; this sees every
+adapter, not only the first 16), plus the port for every further node on the same machine (the first one gets
 6454, the next 6455, ...). So a restarted PC is the same device on the other side, like an ESP32.
-The port a node ends up on is the script's to read: `net.port()`. The default server port and the default
+The port a node ends up on is the script's to read: `net.port()`. A port above 32767 comes back as that
+number (e.g. 40000), not as a negative `int16` (#934). The default server port and the default
 client port are both the Art-Net port, so the second node of a process takes the next free one (#674): that
 documented fallback is a **verbose** line, and only a node whose port the script *named* and did not get is
 a **warning** - a normal two-node start must not fill the log with warnings (the review finding of #687).
@@ -87,10 +89,13 @@ twice (e.g. a reboot).
 - Without `artnet_sync_now()`, the node sends frames of its own without ArtSync, 30 per second
   (`net.artnet_auto_fps(fps)`, 0: none). `net.artnet_fps()`: the frame rate that is sent right now.
 - `set_artnet_buffer(..., wrap_leds = true, ...)`: a universe holds whole pixels only (170 RGB LEDs, 128 RGBW LEDs),
-  without it pixels continue over the universe border.
+  without it pixels continue over the universe border. `target_channels > 512` writes nothing (a pixel has at most
+  8 channels) instead of dividing by zero (#934).
 - The universes a node announces in its ArtPollReplies (SwOut / SwIn, all BindIndexes): `artnet_device.universes()`.
 - Our own ArtPollReply announces ports 1 - 4, or what `net.artnet_ports([...])` sets.
-- Nodes that do not answer ArtPolls (or before they answer): `net.add_artnet_device(ip, name)`.
+- Nodes that do not answer ArtPolls (or before they answer): `net.add_artnet_device(ip, name)`. `0.0.0.0` is
+  refused (#934): such a node used to stop all Art-Net output and ArtPoll replies. `net.ip()` is the address
+  of the interface whose network contains the poller (or the first bound interface), not `0.0.0.0`.
 
 Receiving: `on_artnet(fn(universe, data))` for every universe, frames (all universes that arrive regularly) are
 detected for any number of universes.
@@ -126,17 +131,21 @@ shizonet.use_interfaces("all");            // default
 - `description`: Windows: the adapter ("Intel(R) Ethernet ..."), macOS: the name in the network settings ("Wi-Fi",
   "Thunderbolt 1", "USB 10/100/1000 LAN"; in the system language), Linux: empty.
 - `up`: macOS also needs a link (the media status): a Thunderbolt / Ethernet port without a cable is down.
-- One socket per used interface, bound to its unicast address (`127.0.0.1` for the machine itself): broadcasts and
-  replies leave through the interface of their destination, packets arrive on the socket of the network they came
-  from (#587). Without this, broadcasts would leave through the interface of the default route only, and a machine
-  with several networks would answer on the wrong one. Interfaces that come up later are picked up at the next
-  start of the node (the sockets are bound once).
-- Linux and macOS deliver no broadcast to a socket bound to a unicast address (Windows does). There each interface
-  also gets a receive-only socket bound to its directed broadcast, and one socket is bound to 255.255.255.255, at the
-  same port. Without them two nodes did not find each other, not even on one machine (`shizonet.shio`, 2026-10-29).
-  The addresses differ, so there is no SO_REUSEADDR and a second node still finds the port taken (#674).
+- Windows: one socket per up interface, bound to its unicast address (`127.0.0.1` for the machine itself):
+  broadcasts and replies leave through the interface of their destination, packets arrive on the socket of the
+  network they came from (#587). The sockets are rebuilt when the cached interface list changes (every 2 s, #934):
+  an interface that comes up later, goes down or gets a new address is picked up without a restart. A selection
+  still filters broadcasts and inbound packets; unicast to a known device on an unselected network keeps its socket
+  and is routed as documented above. Unicast to a destination outside every bound subnet leaves through the interface
+  `GetBestInterface(dest)` chooses instead of the first socket in enumeration order (#934).
+- Linux and macOS: one socket bound to all interfaces. A socket bound to a unicast address receives no broadcast
+  there (Windows does), so the per-interface receive-only sockets described before #587 are not used; the directed
+  broadcasts leave through the interface of their destination (the kernel routes by the destination). The same
+  port is used by every node, so a second node still finds the port taken (#674).
 - VibeVJ: *Devices* › *Network* › *Network cards*, kept in `engine/style.json` (`network_interfaces`).
-- Test: `_testing/shizonet_interfaces.shio`.
+- Test: `_testing/shizonet_interfaces.shio` (interface list / selection) and
+  `_testing/native/shizonet_interfaces_934_test.cpp` (Windows socket rebind, `GetBestInterface` fallback, MAC from
+  `shznet_interfaces::query()`).
 
 ## Static buffers
 

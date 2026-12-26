@@ -10,8 +10,11 @@
 //#980: the splats of a scan on the stage are read by nanogui.splats3d (engine/stage/stage.shio stays without the module)
 std.global("stage_splat_loader").set([]() { return nanogui.splats3d(); });
 #include "engine/stage/stage_step"
+#include "engine/stage/stage_scan"
 #include "engine/stage/stage_ai"
 #include "engine/stage/stage_leds"
+#include "engine/stage/stage_device"
+#include "engine/stage/stage_device_app"
 #include "engine/interfaces/ai_capture"
 #include "engine/blackout"
 #include "src/menu/menu"
@@ -22,6 +25,8 @@ using eigen;
 //todo: asset browser trigger in top bar mit ":::" (open close "sidebar")
 
 //std.input();
+
+PREVIEW_WIDTH = 384; //px of the picture of a saved project (save_preview)
 
 class shizoengine
 {
@@ -70,6 +75,10 @@ class shizoengine
 	managed desk = None;
 	//Pictures for AI agents: the screen, a generator, a camera after a lamp test (engine/interfaces/ai_capture.shio)
 	managed ai_capture = None;
+	managed preview_thread = None; //makes the picture of a saved project (save_preview)
+	quitting = false;
+	mcp_changes = 0;               //calls of MCP clients (the Chat too) that changed something (mcp_bridge.shio)
+	saved_mark = None;             //what the project was at its last save or load (change_mark), None: not on disk as it is
 	
 	load_hooks = [];
 	save_hooks = [];
@@ -98,6 +107,7 @@ class shizoengine
 
 	//Autosave (AUTOSAVE_DIR): minutes between two autosaves, 0 is off (Settings > Project, kept in the style file)
 	autosave_minutes = AUTOSAVE_DEFAULT;
+	load_hook_error = None; //what a load hook of load_project threw (they run in threads of their own)
 	autosave_last = 0;      //std.millis_steady() of the last save, autosave or load
 	autosave_ready = false; //only after the start up asked about an old autosave: before, it must not be overwritten
 
@@ -110,6 +120,7 @@ class shizoengine
 		//In engine.ai_interfaces from the start: the Chat and the MCP server can change the fixture setup
 		patch_ai = patch_ai_create(this);
 		stage_ai = stage_ai_create(this);
+		stage_device_register(stage_ai, this);
 		desk = desk_runtime(this);
 		ai_capture = AICapture(this);
 	
@@ -244,7 +255,9 @@ class shizoengine
 			if(this.timeline.timecode)
 				this.timeline.timecode.after_move();
 			
-			//The clips of the timeline (#680): active while the cursor is inside them, their position every frame
+			//The clips of the timeline (#680): active while the cursor is inside them, their position every frame.
+			//The cues tell a play step from a jump by the step of this frame (#941)
+			this.timeline.frame_step = pos_delta;
 			if(this.timeline.clips)
 				this.timeline.clips.tick();
 
@@ -315,6 +328,8 @@ class shizoengine
 			//Errors and warnings to the toasts and the Log (#539), also while a project loads
 			if(this.menu && this.menu.log)
 				this.menu.log.poll();
+			if(this.menu && this.menu.guide)
+				this.menu.guide.tick();
 			
 			//Synthetic input of a test over MCP (debug_input in configs/mcp_server.json, #552): one event per frame
 			if(this.env.debug_input)
@@ -347,6 +362,16 @@ class shizoengine
 
 			this.autosave_tick();
 
+			//The start of an empty project (engine/generators/start_screen.shio): what is plugged in, the last projects
+			if(this.env.start_screen)
+				this.env.start_screen.tick();
+			//Work a click asked for that deletes the clicked button (a project load): once, after the frame
+			if(this.env.after_frame) {
+				work = this.env.after_frame;
+				this.env.after_frame = None;
+				work();
+			}
+
 			//Displays plugged in or out: the roles, the project size and Settings > Display follow (#593)
 			if(this.displays)
 				this.displays.tick();
@@ -354,6 +379,10 @@ class shizoengine
 			//Settings > Sound follows the sound devices while the window is open (#460)
 			if(this.menu && this.menu.asset_menu && this.menu.asset_menu.sound_page)
 				this.menu.asset_menu.sound_page.tick();
+
+			//The projects of the L300 app in the Assets tab
+			if(this.menu && this.menu.asset_menu && this.menu.asset_menu.team_projects)
+				this.menu.asset_menu.team_projects.tick();
 
 			//The shader preview of the Assets tab opens once the mouse rested on a shader (#536)
 			if(this.env.shader_preview)
@@ -430,8 +459,6 @@ class shizoengine
 		screen.status_overlay("Saving...");
 		save_in_progress = true;
 
-		fileio.write_string("engine/last_project.dat", project_env.name);
-
 		//#386: a project folder of an older format keeps its files once before they are written in the current one
 		project_dir = "projects/" + project_env.name;
 		old_format = project_format(project_dir);
@@ -454,10 +481,14 @@ class shizoengine
 		]);
 		*/
 
-		//The project on disk is up to date: the autosave is not needed any more
+		//The project on disk is up to date: the autosave is not needed any more. The start opens it next time, only now
+		//that it was written (#941: before, a failed save of a new name left a start that opened nothing)
 		if(written) {
+			fileio.write_string("engine/last_project.dat", project_env.name);
 			autosave_remove();
 			autosave_last = std.millis_steady();
+			save_preview(project_dir);
+			saved_mark = change_mark();
 		}
 		else
 			std.error("The project " + project_env.name + " was not saved completely, the autosave is kept");
@@ -496,8 +527,44 @@ class shizoengine
 
 		if(!fileio.write_json(dir + "/controls.json", nanogui.serialize_controls(), true, true))
 			all_written = false;
-		write_project_format(dir);
+		write_project_format(dir, view_names());
 		return all_written;
+	}
+
+	//The names of the view tabs, for the list of the start screen: "Set · LED · Show"
+	view_names() {
+		names = "";
+		try {
+			views = menu.generators_menu;
+			ordered = views.ordered_workspaces();
+			for(i = 0; i < ordered.size(); i++)
+				names += (names ? " · " : "") + views.subviews.tab_name(ordered[i].tab);
+		}
+		catch(e) {}
+		return names;
+	}
+
+	//The views as they look now, as projects/<name>/preview.png for the list of the start screen. widget.capture() waits
+	//for the next frame, so a thread does it; a save that quits has no next frame and keeps the picture of the save before
+	save_preview(dir) {
+		if(!menu || !menu.generators_menu || quitting)
+			return;
+		ws = menu.generators_menu.current_workspace();
+		if(!ws || !ws.view.item)
+			return;
+		widget = ws.view.container;
+		if(widget.width() < 100)
+			return;
+		scale = PREVIEW_WIDTH / std.float(widget.width());
+		preview_thread = std.thread([widget, dir, scale](){
+			try {
+				widget.capture(dir + "/preview.png", scale);
+			}
+			catch(e) {
+				std.warn("No preview picture of " + dir + ": " + e);
+			}
+		});
+		preview_thread.run();
 	}
 
 	// Autosave
@@ -507,7 +574,7 @@ class shizoengine
 
 	//Called at the end of every frame
 	autosave_tick() {
-		if(!autosave_ready || autosave_minutes <= 0 || save_in_progress || load_in_progress)
+		if(!autosave_ready || autosave_minutes <= 0 || save_in_progress || load_in_progress || views_building)
 			return;
 		//Not in show mode: the show is built, it is only played, and a save there could make a frame late. The time
 		//starts again, so the first autosave comes a full interval after leaving show mode
@@ -575,14 +642,10 @@ class shizoengine
 		catch(e) {}
 		name = info.name ?? "";
 		what = name ? "of the project " + name : "of a project without a name";
-		question = "VibeVJ did not close properly. Restore the autosave " + what + (info.time ? " from " + info.time : "") + "?\n" +
-			"No deletes it" + (name ? " and opens the project as it was last saved." : ".");
-		res = "no";
-		try {
-			res = screen.modal_yes_no(question, "Restore autosave");
-		}
-		catch(e) {}
-		if(res != "yes") {
+		question = "VibeVJ did not close properly. Restore the autosave " + what + (info.time ? " from " + info.time : "") + "?" +
+			(name ? "\nDelete it opens the project as it was last saved." : "");
+		//Esc keeps the work: only a click on Delete it deletes the autosave
+		if(ask(["Restore", "Delete it"], question, "Restore autosave", "Restore") == "Delete it") {
 			autosave_remove();
 			return false;
 		}
@@ -657,11 +720,80 @@ class shizoengine
 		catch(e) {}
 	}
 
-	//Whether VibeVJ may quit now (Exit, the close button, Cmd + Q): a named project is saved, an unnamed one asked about
+	//A question with a button per choice; returns the one that was clicked ("" when no dialog can open). Esc is escape, by
+	//default the last choice. Compare the answer: every choice is a string and counts as true, "no" as well (2026-12-24:
+	//"Save over it?" answered with no saved over the project)
+	ask(choices, message, title, escape = "") {
+		try {
+			return escape != "" ? screen.modal_choice(choices, message, title, escape) : screen.modal_choice(choices, message, title);
+		}
+		catch(e) {}
+		//A nanogui built before modal_choice (the tracked Windows dll): yes, no and cancel in the order of the choices
+		try {
+			res = choices.size() == 3 ? screen.modal_yes_no_cancel(message, title) : screen.modal_yes_no(message, title);
+			if(res == "yes" || choices.size() == 1)
+				return choices[0];
+			return res == "cancel" ? choices[2] : choices[1];
+		}
+		catch(e) {}
+		return "";
+	}
+
+	//A message with an OK button
+	say(message, title) {
+		ask(["OK"], message, title);
+	}
+
+	//Something is in the open project: a view, a lamp, a clip of the timeline or a step to undo
+	project_has_content() {
+		if(std.global("project").name || patch.fixtures.size() || stage.objects.size())
+			return true;
+		return env.layout_has_content && env.layout_has_content();
+	}
+
+	//Before the open project makes room for another one (New project, Open, a template): save it first? true to go on
+	confirm_leave_project(title) {
+		if(save_in_progress || load_in_progress || views_building)
+			return false;
+		if(!project_has_content())
+			return true;
+		project_env = std.global("project");
+		what = project_env.name ? "\"" + project_env.name + "\"" : "the open project (it has no name yet)";
+		res = ask(["Save", "Don't save", "Cancel"], "Save " + what + " first? What was changed since the last save is lost otherwise.", title);
+		if(res == "Don't save")
+			return true;
+		if(res != "Save")
+			return false;
+		if(project_env.name)
+			return this.save_project() ? true : false;
+		if(!env.save_project_as)
+			return false;
+		//true when it really was saved: the form can be cancelled
+		return env.save_project_as() ? true : false;
+	}
+
+	//Where the undo history, the lamps, the stage and the changes over MCP stand: another text after a save means that
+	//something was changed
+	change_mark() {
+		history = menu && menu.generators_menu ? menu.generators_menu.undo_history : None;
+		return (history ? history.state_id() : 0) + "|" + patch_revision + "|" + stage_revision + "|" + mcp_changes;
+	}
+
+	//Did the user change the open project since it was saved or opened? What is no step of the undo history (which clips
+	//run, the position of the timeline, Solo) is no change
+	changed_since_save() {
+		return !saved_mark || saved_mark != change_mark();
+	}
+
+	//Whether VibeVJ may quit now (Exit, the close button, Cmd + Q): asks when something was changed since the last save
 	confirm_quit() {
+		quitting = true;
 		ok = this.confirm_quit_project();
-		if(ok)
+		quitting = ok;
+		if(ok) {
 			this.save_window_state();
+			this.shutdown(); //std.exitprocess of the callers runs no __deinit__
+		}
 		return ok;
 	}
 
@@ -670,29 +802,41 @@ class shizoengine
 		project_env = std.global("project");
 		
 		if(project_env.name) {
-			this.save_project();
+			//A named project was always saved here: trying something out and closing VibeVJ wrote over the show (2026-12-25).
+			//Without a change it still is, so the clips that run now run again at the next start
+			if(!save_in_progress && !load_in_progress && changed_since_save()) {
+				res = ask(["Save", "Don't save", "Cancel"], "Save the changes to \"" + project_env.name + "\" before quitting?", "Quit");
+				if(res == "Don't save") {
+					autosave_remove();
+					return true;
+				}
+				if(res != "Save")
+					return false; //Cancel
+			}
+			if(!save_in_progress && !load_in_progress && !this.save_project())
+				return ask(["Quit anyway", "Cancel"], "\"" + project_env.name + "\" could not be saved completely, the Log has the details. Quit without saving?", "Quit") == "Quit anyway";
 			return true;
 		}
 		
 		if(save_in_progress || load_in_progress)
 			return false;
 		
-		res = None;
-		try {
-			res = screen.modal_yes_no_cancel("Save the new project before quitting?", "Quit");
+		//Nothing in it, nothing to ask about
+		if(!project_has_content()) {
+			autosave_remove();
+			return true;
 		}
-		catch(e) {
-			return false;
-		}
+
+		res = ask(["Save", "Don't save", "Cancel"], "Save the new project before quitting?", "Quit");
 		
-		if(res == "no") {
+		if(res == "Don't save") {
 			//Don't save: quit and lose the unnamed project, on purpose. Its autosave goes too, the next start does
 			//not offer it. (A save removes the autosave by itself)
 			autosave_remove();
 			return true;
 		}
 		
-		if(res != "yes")
+		if(res != "Save")
 			return false; //Cancel
 		
 		//Save: the existing "Save as…" dialog of the asset browser (no second save-as implementation)
@@ -708,6 +852,68 @@ class shizoengine
 		return project_env.name ? true : false;
 	}
 	
+	//An empty project without a name. Whoever calls it asked before (confirm_leave_project)
+	new_project() {
+		if(save_in_progress || load_in_progress)
+			return false;
+
+		screen.status_overlay("Loading...");
+		load_in_progress = true;
+		if(menu && menu.generators_menu)
+			menu.generators_menu.cover_load(true);
+		try {
+			//Nothing of the project before stays: its lamps and its stage went into the next save (2026-12-24)
+			patch = patch_new();
+			patch_changed();
+			stage = stage_new();
+			stage_changed();
+
+			std.free(main_generator_view.item);
+
+			for(i = 0; i < load_hooks.size(); i++) {
+				try {
+					load_hooks[i](None);
+				}
+				catch(e) {
+					std.error("Cannot run load hook: " + load_hooks.key(i) + ": " + e);
+				}
+			}
+
+			//The Blackout button is cleared too: the outputs stay as they are (engine/blackout.shio)
+			if(blackout)
+				blackout.loading = true;
+			nanogui.deserialize_controls([clear=true]);
+			//The timeline starts at its beginning, not where the project before was playing
+			timeline.stop();
+			timeline.follow_btn.value(1); //(clear sets every control to 0)
+			//A new project takes its size from the output displays (#593)
+			project_size_source.value(0);
+			if(displays)
+				displays.apply_project_size();
+		}
+		catch(e) {
+			std.error("New project: " + e);
+		}
+		if(blackout) {
+			blackout.loading = false;
+			blackout.sync();
+		}
+
+		project_env = std.global("project");
+		project_env.name = None;
+		project_env.label.text("<New Project>");
+		if(fileio.exists("engine/last_project.dat"))
+			fileio.remove("engine/last_project.dat");
+		//(the autosave of the project before stays until the next one: "Don't save" can be a mistake)
+		autosave_last = std.millis_steady();
+
+		screen.status_overlay("");
+		load_in_progress = false;
+		if(menu && menu.generators_menu)
+			menu.generators_menu.cover_load(false);
+		return true;
+	}
+
 	//folder: where the project is read from. "templates" (#425) loads a template as a new project without a name:
 	//Save asks for one, so the template itself is never overwritten
 	//from_dir: read the files from this folder instead (the autosave), the project is called name ("": no name)
@@ -729,12 +935,7 @@ class shizoengine
 		
 		if(!fileio.is_directory(project_dir)) {
 			std.error((is_template ? "Template" : "Project") + " not found: " + name);
-			//nanogui has no plain "OK" box: modal_yes_no is the only cross-platform, user-dismissible
-			//message dialog (status_overlay cannot be closed by the user, std.messagebox is Windows only)
-			try {
-				screen.modal_yes_no("Project " + name + " not found", "Load project");
-			}
-			catch(e) {}
+			say((is_template ? "Template " : "Project ") + name + " not found.", "Open project");
 			return false;
 		}
 		
@@ -742,10 +943,7 @@ class shizoengine
 		format = project_format(project_dir);
 		if(format > PROJECT_FORMAT) {
 			std.error("Project " + name + " has format " + format + ", this VibeVJ reads up to " + PROJECT_FORMAT);
-			try {
-				screen.modal_yes_no("Project " + name + " was saved by a newer VibeVJ (format " + format + "). Update VibeVJ to open it.", "Load project");
-			}
-			catch(e) {}
+			say("Project " + name + " was saved by a newer VibeVJ (format " + format + "). Update VibeVJ to open it.", "Open project");
 			return false;
 		}
 
@@ -763,9 +961,11 @@ class shizoengine
 		if(!unnamed)
 			fileio.write_string("engine/last_project.dat", name);
 		
-		screen.status_overlay("Loading...");
+		screen.status_overlay(name ? "Opening " + name + "…" : "Loading…");
 		
 		load_in_progress = true;
+		if(menu && menu.generators_menu)
+			menu.generators_menu.cover_load(true);
 		
 		load_timer = std.millis_steady();
 		if(blackout)
@@ -801,6 +1001,7 @@ class shizoengine
 			std.error("Cannot load the stage of " + name + ": " + e);
 		}
 
+		load_hook_error = None;
 		try {
 			managed load_threads = [];
 			
@@ -814,6 +1015,10 @@ class shizoengine
 					}
 					catch(e) {
 						std.error("Cannot load hook: " + hook_name + ": " + e);
+						//Its file is there but did not come in: the next Save would write the half-loaded state over it.
+						//(A project from before a part existed has no file of it, that is no error)
+						if(fileio.exists(project_dir + "/" + hook_name + ".json"))
+							this.load_hook_error = hook_name + ": " + e;
 					}
 				});
 				
@@ -824,6 +1029,7 @@ class shizoengine
 			for(i = 0; i < load_threads.size(); i++) {
 				load_threads[i].join();
 			}
+			load_error = load_error ?? load_hook_error;
 			
 			controls = migrate_project_file("controls", fileio.read_json(project_dir + "/controls.json"), format);
 			nanogui.deserialize_controls(controls);
@@ -847,6 +1053,12 @@ class shizoengine
 			blackout.loading = false;
 			blackout.sync();
 		}
+		//A template is a start: its timeline too, not where it was playing when it was saved. A project opens where it was,
+		//but paused: opened before the show or at home, it must not start by itself (2026-12-25)
+		if(is_template)
+			timeline.stop();
+		else
+			timeline.play_btn.value(0);
 		std.print("Loading took: ", (std.millis_steady() - load_timer) / 1000.0, " seconds.");
 		//The first autosave of this project comes a full interval later
 		autosave_last = std.millis_steady();
@@ -857,6 +1069,10 @@ class shizoengine
 		//ctx.fps(tmp_fps);
 		
 		load_in_progress = false;
+		if(menu && menu.generators_menu)
+			menu.generators_menu.cover_load(false);
+		//The project is on disk as it is now, except one that comes from the autosave
+		saved_mark = from_dir ? None : change_mark();
 
 		//Not all of it came in (the error used to be swallowed: the project showed up empty under its name, and the next
 		//Save, Quit or autosave wrote that over it). Without a name Save asks for one and the files on disk stay
@@ -868,11 +1084,8 @@ class shizoengine
 				project_env.name = None;
 				project_env.label.text(name + " (not loaded completely)");
 			}
-			try {
-				if(!env.load_quiet)
-					screen.modal_yes_no("Project " + name + " could not be loaded completely (" + load_error + ").\nIt is open without a name: Save asks for one, the files of " + name + " stay as they are. The Log has the details.", "Load project");
-			}
-			catch(e) {}
+			if(!env.load_quiet)
+				say("Project " + name + " could not be loaded completely (" + load_error + ").\nIt is open without a name: Save asks for one, the files of " + name + " stay as they are. The Log has the details.", "Open project");
 			return false;
 		}
 		return true;
@@ -924,6 +1137,17 @@ class shizoengine
 	
 	shutdown() {
 		std.print("Shutting down ..");
+		//a scan that is being built is told to stop: its trainer must not go on without VibeVJ (engine/stage/stage_scan.shio)
+		try {
+			stage_scan_stop_all();
+		}
+		catch(e) {}
+		//the address the web remote was announced to hears that it is gone (engine/webremote/announce.shio)
+		try {
+			if(env.web_remote)
+				env.web_remote.quit();
+		}
+		catch(e) {}
 	}
 	
 	register_artnet_callback(generator, callback) {
@@ -932,6 +1156,8 @@ class shizoengine
 	
 	load_in_progress = false;
 	save_in_progress = false;
+	views_building = 0;       //views are being filled in another thread (a device of the stage): no autosave, no other project and
+	                          //no query of a client reads them half built
 }
 
 engine = shizoengine();

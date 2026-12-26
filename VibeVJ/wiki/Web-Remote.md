@@ -5,7 +5,7 @@ Clipview, pages of controls you pick (in VibeVJ or on the phone itself) and a sm
 a web page that VibeVJ serves itself: nothing to install, no internet needed. It works in Safari and Chrome on phones
 and tablets.
 
-![The web remote on a phone: the bar with the transport and the blackout, the clips of a Clipview, the layer masters](media/webremote-phone.png)
+![The web remote on a phone: the clips as pictures, the live ones green, the layer masters below them, the transport and the tabs at the bottom](media/webremote-phone.png)
 
 ## Turn it on
 
@@ -39,7 +39,7 @@ when people you do not trust saw the PIN.
 
 ## What the remote shows
 
-The bar at the top is always there:
+The bar at the bottom, where the thumbs are, is always there:
 
 | Button | What it does |
 |---|---|
@@ -48,21 +48,24 @@ The bar at the top is always there:
 | − / BPM / + | The tempo, one BPM down or up |
 | Tap | Tap the beat; the press counts, as with *Tap* in VibeVJ |
 | Blackout | All outputs to black at once, and back with a fade, as the [blackout](Output-and-Devices.md#blackout) of VibeVJ. Red while on |
-| Eye | The [live preview](#live-preview): a small picture of your output above the tabs. Only there while the preview is on in VibeVJ |
 
-The four dots show the beat while the timeline plays. *SHOW* appears while VibeVJ is in
-[show mode](Timeline.md#show-mode). The dot at the right end is green while the phone is connected.
+The first line shows the name of the project. The dot before it is green while the phone is connected, the four dots
+show the beat while the timeline plays, and *SHOW* appears while VibeVJ is in [show mode](Timeline.md#show-mode). The eye
+is the [live preview](#live-preview): it is only there while the preview is on in VibeVJ.
 
-Below the bar are the tabs: *Clips* and one tab for each [page](#pages) of controls (*Controls* at the start).
+The tabs are at the bottom edge on a phone and under the first line on a wider screen: *Clips* and one tab for each
+[page](#pages) of controls (*Controls* at the start).
 
 **Clips** shows the grid of a [Clipview](Clipview.md) as in VibeVJ: the layers from the top, the columns side by side.
-Tap a clip to start it (the live clip of each layer is green), tap ▶ of a column to start the column, ■ of a layer to
-stop the layer. Below the grid are the masters of the layers. With several Clipviews (a CueList counts as one), buttons
-above the grid pick one. A wide grid scrolls sideways.
+Every clip is a tile with its picture, and the picture follows the clip: a live one every second or so, the others now
+and then. Tap a clip to start it (the live clip of each layer has a green frame), tap ▶ of a column to start the
+column; a column with a name of its own ([*Rename…*](Clipview.md) in VibeVJ) shows it. The empty rows and columns at the end are left out. The
+big faders are the masters of the layers, with ■ to stop the layer. With several Clipviews (a CueList counts as one),
+buttons above the grid pick one. A grid that is bigger than the screen scrolls, the ▶ buttons and the faders stay.
 
 **Controls** (and every other page) holds your own controls: the ones you picked in VibeVJ or on the phone (see below).
 
-![The Controls page on a phone: two faders, a choice, a button](media/webremote-phone-controls.png)
+![The Controls page on a phone: two faders and a choice](media/webremote-phone-controls.png)
 
 Faders: put a finger anywhere on a fader and slide. The value moves with the finger from where it was, it never jumps to
 where you touch. Each finger has its own fader: move two or more at once. When the value changes in VibeVJ (the mouse,
@@ -77,9 +80,9 @@ MIDI, a link, a cue), the fader on the phone moves with it, except while your fi
 | Choice | A list (a blend mode, a preset) | A button for each entry |
 | XY | A vector of two (a position), or two faders made into one pad on the phone | A square pad: drag the point |
 
-On a tablet everything is bigger, and the grid shows more columns:
+On a tablet, a computer or a phone held across, the masters and the live preview are at the right:
 
-![The web remote on an iPad](media/webremote-tablet.png)
+![The web remote on a tablet: the clips at the left, the live preview and the layer masters at the right](media/webremote-tablet.png)
 
 ## Pages
 
@@ -106,7 +109,7 @@ in this project".
 
 Tap **Edit** on a page. The controls get a dashed frame and stop playing, so nothing moves by mistake.
 
-![Edit mode on a phone: the page Phone, a fader, + Add, an XY pad over the whole row](media/webremote-phone-edit.png)
+![Edit mode on a phone: the name of the page and its arrows, two faders, + Add, a choice over the whole row](media/webremote-phone-edit.png)
 
 | What | How |
 |---|---|
@@ -136,7 +139,8 @@ you walk around with the phone.
 
    ![The page Preview of the window: Live preview, pictures a second, width, quality, what it costs](media/webremote-preview-window.png)
 
-2. On the phone tap the eye in the bar. The picture appears above the tabs; tap the eye again to hide it.
+2. On the phone tap the eye in the first line. The picture appears above the clips; tap the eye again to hide it. On a
+   wide screen it is there from the start.
 3. With more than one picture there is a list under it: an *Output* shader (Shaders › Utilities › output), a
    Clipview, a shader in a view of its own. Each phone picks its own.
 
@@ -156,12 +160,40 @@ without waiting for it, and turned into a JPEG on a thread of its own, so the fr
 phone. The preview settings belong to this computer, not to the project. The picture is about 5 to 30 KB; at 5
 pictures a second that is less than 150 KB a second of the Wi-Fi.
 
+## Announce
+
+A web page cannot search the network for VibeVJ. With *Announce* VibeVJ tells a web address of your choice that the web
+remote is on, so that the app of your team can show "VibeVJ is running" and open the remote with one tap. The app of the
+collective L300 can do that; any other server can too (what it gets is in the head of
+`engine/webremote/announce.shio`).
+
+1. Get the address from the app (in the L300 app: *Einstellungen › VibeVJ*).
+2. *Pairing and controls…* › page *Pairing*: paste it and switch on *Announce*. It is off at the start.
+3. The line below says *Announced 21:04.*, or what is wrong.
+
+Every minute, and when something changes, the address gets: the name of this computer, its addresses in the local network
+(`http://192.168.1.20:13350/`, and its name, `http://vj-pc.local:13350/`), the PIN and the name of the project; and that the
+web remote went off (also when VibeVJ closes). Nothing else, and nothing comes back: the phone plays VibeVJ directly over the local network, so it
+still has to be in the same one. Treat the address like a password. It has to start with `https://`.
+
+Without internet nothing can be announced. The QR code always works, and a phone that was paired before opens the same
+address again (the name with `.local` stays the same in another Wi-Fi).
+
+The same address opens the projects of the L300 app in the *Assets* tab, also with *Announce* off: see
+[Files from the L300 app](Assets.md#files-from-the-l300-app).
+
 ## Cue call for the crews
 
 The address of the remote with `/cuecall` at the end (for example `http://192.168.1.20:13350/cuecall`) is the
 [cue call](Lighting-Desk.md#cue-call) of the lighting desk: per crew (Lighting, Video, SFX, Laser) the next cue of the
 master deck in bars.beats, *STANDBY*, 3, 2, 1 and a green *GO* on the beat. Pair the phone on the remote first (the
 page uses its token); pick a crew at the top to see it big. The page only reads, it changes nothing.
+
+## Scan the venue
+
+The page *Scan the venue* of the remote (`/scan`) films the room with the phone for a 3D scan on the
+[stage](Stage.md#scan-the-venue-with-a-phone). It is off until you switch on *Phones can send scans* (window *Pairing
+and controls…*, page *Scan*, or *Add* › *Scan with a phone…* in the Stage menu); its QR code is there too.
 
 ## How the changes count
 
@@ -179,7 +211,13 @@ The remote sets values as a MIDI controller does:
 - A paired phone reaches the transport, the blackout, the clips and the controls on its pages, nothing else: no
   files, no projects, no settings. In its edit mode it can put any control of the project on a page; switch *Phones
   can edit the pages* off to hold the phones to the pages you made. The remote serves only the files of its own page.
-- The live preview is off until you switch it on, and only paired phones get its pictures.
+- The live preview is off until you switch it on, and only paired phones get its pictures. The small pictures of the
+  clips go to paired phones only as well, while they show the clips.
+- [*Announce*](#announce) is off until you switch it on. Then the PIN, the addresses and the name of the project go to the
+  one address you pasted: only paste an address of an app you trust.
+- Scans are off until you switch on *Phones can send scans*. Then a paired phone can send pictures of the room and
+  scan files. They go into `assets/Stage/Scans` and nowhere else, under names VibeVJ makes, and the scan is put on the
+  stage. Not in show mode.
 - A phone that sends too many changes a second gets "Too fast" and has to wait.
 - The remote uses plain HTTP, like most stage equipment. Anyone who can read the traffic of the Wi-Fi can read the
   pairing of a phone. For shows where that matters, use a network of your own (a small router for VibeVJ and the
@@ -197,8 +235,9 @@ The remote sets values as a MIDI controller does:
 | "… (not found)" in *Network* | The network card picked before is not there (another place, another adapter): pick another one |
 | "Wrong PIN" / "Too many tries" | Check the PIN in VibeVJ; after too many tries wait a minute |
 | The phone asks for the PIN again | The PIN was renewed (*New PIN*) or the phone forgot its data: pair again |
-| The dot in the bar is red | The connection is gone (Wi-Fi, VibeVJ closed, the web remote off). The page connects again by itself |
-| No eye in the bar | The live preview is off in VibeVJ (*Pairing and controls…* › *Preview*), or the project has no output shader and no view with a picture |
+| The dot before the name is red | The connection is gone (Wi-Fi, VibeVJ closed, the web remote off). The page connects again by itself |
+| A clip shows its name but no picture | It has no picture (a Phaser), or it is black at the moment. A VibeVJ older than the web remote has no pictures at all, see [Live preview](#live-preview) |
+| No eye in the first line | The live preview is off in VibeVJ (*Pairing and controls…* › *Preview*), or the project has no output shader and no view with a picture |
 | The preview is slow or jerky | A slow Wi-Fi: lower *Width* or *Quality*. The preview never makes more pictures a second than VibeVJ draws frames |
 | No *Edit* on a page | *Phones can edit the pages* is off in VibeVJ |
 | "Show mode: the pages cannot be changed now" | Leave show mode in VibeVJ to edit the pages |

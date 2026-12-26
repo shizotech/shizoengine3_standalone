@@ -30,8 +30,8 @@ macOS instead (see [On a Mac](#on-a-mac) below):
     by dragging a tab bar away from the top.
   - On Linux the window manager does the full screen, so its own keys or menu for it work too, and the buttons follow.
   - On a Wayland desktop VibeVJ runs through XWayland, and the full screen works the same way.
-- **Close** (✕) works like *Exit* in the [Projects tab](#projects-tab): a project with a name is saved and VibeVJ quits, an unnamed project
-  first asks "Save the new project before quitting?". In show mode it does nothing, so a stray click does not end the
+- **Close** (✕) works like *Exit* in the [Projects tab](#projects-tab): when something is not saved yet, it
+  asks first whether to save it. In show mode it does nothing, so a stray click does not end the
   show.
 - **Move:** drag an empty part of the top bar or of the sidebar's tab bar. A plain click on it changes nothing. Tabs,
   **+** and the buttons do not move the window.
@@ -51,7 +51,7 @@ macOS instead (see [On a Mac](#on-a-mac) below):
 - **Move** by dragging the free part of the top bar or the band of the sidebar. The window snaps to the edges of the
   screen like every Mac window. A **double click** there does what *System Settings › Desktop & Dock › Double-click a
   window's title bar* says (zoom or minimize). **Resize** at any edge or corner.
-- **Closing** the window or **Cmd + Q** works like *Exit*: a named project is saved, an unnamed one asks first.
+- **Closing** the window or **Cmd + Q** works like *Exit*: it asks first when something is not saved.
 - **The menu bar** at the top of the screen has *File*, *Edit*, *View*, *Show*, *Window* and *Help*. Its items do what
   their keys do; *VibeVJ › Settings…* (**Cmd + ,**) opens the settings, *Help › VibeVJ Help* (**Cmd + ?**) this wiki.
 - **The trackpad:** two fingers move a Patchview, the timeline (sideways) and the mapping editors; pinch to zoom.
@@ -151,7 +151,7 @@ All gestures are on [Shortcuts and tips](Shortcuts-and-Tips.md#tooltips).
 
 ## Sidebar
 
-The sidebar has five tabs. The settings are not here: they have a window of their own, opened from the
+The sidebar has four tabs. The settings are not here: they have a window of their own, opened from the
 [top bar](#top-bar).
 
 | Tab | What you find there |
@@ -159,8 +159,7 @@ The sidebar has five tabs. The settings are not here: they have a window of thei
 | *Projects* | New, open and save, an overview of the project you have open, and all your projects and templates. See [Projects tab](#projects-tab). |
 | *Assets* | All assets in the `assets` folder: generators, shaders, views, textures, fixtures. What comes with VibeVJ is on [Assets](Assets.md). |
 | *Devices* | *MIDI*, *Network* (*Art-Net*, *ShizoNet*) and *Fixtures*. See [MIDI](MIDI.md) and [Output and devices](Output-and-Devices.md). |
-| *Chat* | An AI chat that can look at and change your generators. |
-| *MCP* | A server for outside AI tools (for example Claude), next to the chat. |
+| *AI* | Two tabs: *MCP*, a server for outside AI tools (for example Claude), and *Chat*, an AI chat inside VibeVJ. Both can look at and change your generators, also at the same time. See [AI tab](#ai-tab). |
 
 - **Show or hide the sidebar:** the sidebar button at the left edge of the top bar (tooltip *Show / hide the sidebar*).
   The views and the timeline take the free space.
@@ -187,7 +186,8 @@ From top to bottom:
   the front and the area shows, also inside a Tabview. The overview follows while you work: a new generator, a
   closed view or a renamed tab shows up in it.
 - ***Projects*:** every saved project, newest first. The one you have open has a check mark. Click a project to open
-  it. A click on the open one asks first, then opens its saved state again: what you changed since the last save is
+  it. Before that VibeVJ asks if it should save the open one (*Save*, *Don't save*, *Cancel*). A click on the one that is
+  open asks too, then opens its saved state again: what you changed since the last save is
   lost.
 - ***Templates*:** the templates, if there are any. Click one to start a new project from it. See
   [Templates](Getting-Started.md#templates).
@@ -203,11 +203,21 @@ Dragging a view or a generator out of another project in the list into your proj
 - **Double-click a file** to open its text in a new tab next to *Views*. Close that tab with its ×.
 - After you save a preset, press refresh if the new file does not show up yet.
 
-### Chat tab
+### AI tab
 
-1. The first time, fill in *API*, *Token* and, if you want, *Model*, then click *Connect*.
-2. Type in the box at the bottom and click *Send*. *Stop* ends an answer, *Clear* empties the chat.
-3. The list under *Clear* sets how hard it thinks: *Low*, *Medium* or *High*.
+It has two tabs of its own: *MCP* (in front) and *Chat*. Both keep running when you switch between them.
+
+#### Chat tab
+
+1. The first time, fill in *API*, *Token* and, if you want, *Model*, then click *Connect*. A wrong address shows a red
+   note under *Connect* after some seconds; VibeVJ stays usable meanwhile.
+2. Type in the box at the bottom and press Enter (or click *Send*). Shift+Enter starts a new line. While the agent works
+   the line above the box says *Working…*; *Stop* ends the answer, *Clear* empties the chat. A message you send while
+   it works goes into the running task.
+3. The bar at the top: the model (when the API lists several), how hard it thinks (*Effort: low*, *medium* or *high*)
+   and the gear, which opens the settings again (address, token, model).
+
+Each answer shows under *Agent*: what it thinks (*Thinking…*) and every tool it uses, folded; click one to open it.
 
 Next time, one click on *Connect* is enough.
 
@@ -215,7 +225,7 @@ The chat works on the generator you clicked last, and on the [fixture setup](Out
 without a click: its lamps, groups, nodes and DMX addresses, and the channels that are used twice. An AI tool on the
 *MCP* tab gets the same (the generator `fixture_setup` in its list).
 
-### MCP tab
+#### MCP tab
 
 *Start server* runs a server for AI tools outside VibeVJ (for example Claude); *Endpoint* is the address to give the
 tool. Any computer in the network can connect. *Allow changes* off lets the tools only read, *Pause* rejects
@@ -247,6 +257,7 @@ view or generator; you split it to get more areas.
 | Patchview | A free area: generators sit in their own windows anywhere, and their links are drawn. See [Generator windows](#generator-windows). |
 | Tabview | Tabs, each holding one view or generator. See [Things to know](#things-to-know). |
 | Links | Every link of the project in one list: where it comes from, where it goes, its type and value. See [The Links view](Linking.md#the-links-view). |
+| Show | The way of every picture to the outputs, the lamps, and a check before the show. See [Show view](Show-View.md). |
 | HorizontalSplit | Two or more areas side by side. Drag the line between two of them to change their sizes. |
 | VerticalSplit | Two or more areas on top of each other. Drag the line between two of them to change their sizes. |
 
@@ -262,11 +273,14 @@ listed in the *Assets* tab.
 
 ### An empty area
 
-An empty area asks "What goes here?":
+An empty area asks "What goes here?". A project with nothing in it shows the
+[start screen](Getting-Started.md#the-start-screen) instead, when there is room for it.
 
 ![An empty area: a tile for every view, saved layouts and presets below](media/empty-area.png)
 
-- **Tiles:** one per view (*Clipview*, *CueList*, *Patchview*, *Tabview*, *Links*), with its icon, name and purpose. Click one.
+- **Tiles:** one per view (*Clipview*, *CueList*, *Patchview*, *Tabview*, *Links*, *Show*), with its icon, name and purpose. Click one.
+- ***New here? Your first show, step by step*:** only in an empty project whose window is too small for the start screen; opens the small window that leads through a first show, see
+  [Tutorials](Tutorials.md#the-tutorials).
 - **Layouts:** layouts you saved from a view tab (right-click the tab, *Save layout as preset…*). Click one to get the
   whole layout into the area.
 - **Presets:** up to twelve presets of the views, below the tiles. Click one to load it.
@@ -416,6 +430,8 @@ again. The two buttons in the top bar do the same; their tooltips name the step.
 - **Values** too: a slider you dragged (the whole drag, from pressing to letting go, is one step), a switch or a list
   you clicked, a number or a text you typed and confirmed. Turning the mouse wheel over a field is one step as long as
   you keep turning. The tooltip names the control: *Undo: Value: Bias*.
+- **Lamps** too: what you change in the [fixture setup](Output-and-Devices.md#set-up-your-lamps), such as lamps added,
+  moved or removed, their addresses, and the groups.
 - **Not values:** what a [link](Linking.md), [MIDI](MIDI.md), the timeline or a generator itself sets, anything you do
   in show mode, and the controls that steer rather than edit: Play, Stop, Follow, the position, the view switch and
   *Snap windows* of the timeline bar, the autoplay buttons of a Clipview and the position of a video. A button that

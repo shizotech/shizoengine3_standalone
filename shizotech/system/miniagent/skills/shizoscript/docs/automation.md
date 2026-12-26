@@ -2,7 +2,7 @@
 
 There is no GitHub CI (`.github/workflows-disabled/`). Claude runs take its place: cloud routines (claude.ai/code/routines,
 environment "Shizo") and scheduled tasks of the Claude desktop app on the test machines. All of them report on GitHub;
-nothing merges by itself: merging stays with Marc. A PR without a platform label is merged once its checks are green;
+nothing merges a PR by itself: merging a PR stays with Marc. A PR without a platform label is merged once its checks are green;
 the nightly checks of `main` test it on Windows and the Mac afterwards.
 
 ```
@@ -12,19 +12,20 @@ issue opened ──► Issue worker ──► PR (claude/auto-<n>-…) ──►
                                                                           ▼
                                                      Windows / Mac test queue at night ──► windows-tested / mac-tested
 nightly check of main (Linux, Windows, Mac) ──► #625, branch `stable` moved when all three pass
-daily PR maintenance ──► main merged into behind PR branches, status table in #630
+daily PR maintenance ──► leaves clean behind PR branches alone; merges only conflicts, reports overlapping paths, status table in #630
 ```
 ## Cloud routines
 
 | Routine | When | What | Reports |
 |---|---|---|---|
-| Issue worker (Opus) | an issue is opened / reopened; and 02:00 UTC | picks open issues an agent can finish alone (bugs first, `verified`, severity), implements them on `claude/auto-<n>-<slug>`, checks them (`/precheck`), opens a PR `Fixes #n`. At most 10 a day; asks instead of guessing (`needs-info`) | PR, comments on the issue |
-| PR precheck | a PR is opened / reopened / ready for review | the checks of `/precheck` for what the PR changes (Linux build, tests, the macOS build with clang + libc++, shaders, assets, wiki), a review for real problems, the labels `needs-windows` / `needs-mac` by the table of `CLAUDE.md` (*Tests on Windows and the Mac*) | one comment per head commit |
-| Daily PR maintenance | 05:00 UTC | merges `main` into `claude/*` PR branches that fell behind (clean or mechanical conflicts only, built before the push), lists every open PR with what it waits for | body of #630, comments on conflicts |
-| Nightly Linux / macOS check | 01:00 UTC | build, `run_tests.sh` (also the GUI tests under Xvfb), `check_stdlib.sh`, `check_libcxx_linux.sh`, `check_glsl.py`, assets, `smoke.py static generators` of `main` | #625, only on change |
+| Issue worker (Opus) | an issue is opened / reopened; and 02:00 UTC | picks open issues an agent can finish alone (bugs first, `verified`, severity), implements them on `claude/auto-<n>-<slug>`, checks them (`/precheck`), opens a PR `Fixes #n`. At most 20 a day (stale `auto-in-progress` labels, older than 6 h without a pushed branch, do not count); asks instead of guessing (`needs-info`) | PR, comments on the issue |
+| PR precheck | a PR is opened / reopened / ready for review, and every few hours for heads without a marker or whose patch-id differs from every marker | the checks of `/precheck` for what the PR changes (Linux build, tests, the macOS build with clang + libc++, the MSVC check for C++, the generated core copies in sync, shaders, assets, app scripts, wiki), a review for real problems, the labels `needs-windows` / `needs-mac` by the table of `CLAUDE.md` (*Tests on Windows and the Mac*). A head whose PR diff has the same patch-id as a checked head needs no new check; the routine writes a marker for it | one comment per head commit |
+| Daily PR maintenance | 05:00 UTC | leaves a behind PR branch alone when its merge is clean; merges `main` into a branch only when the merge conflicts, builds and tests the merged result, lists every open PR with what it waits for, hands stale heads to the precheck, reports main changes that touch a PR path as a semantic risk and platform labels the `CLAUDE.md` table does not ask for | body of #630, comments on conflicts, label findings |
+| Nightly Linux / macOS check | 01:00 UTC | build, `run_tests.sh` (also the GUI tests under Xvfb), `check_stdlib.sh`, `check_libcxx_linux.sh` (`CMAKE_BUILD_TYPE=Check`: `-O1`, no `-g`, so it writes no debug symbols), `check_glsl.py`, assets, `smoke.py static generators` of `main` | #625, only on change |
 
 In the cloud containers `gh` reaches only the REST API of this repository: `gh issue list` / `gh pr list` / `gh issue view`
-(GraphQL) and `search/issues` answer 403 (2026-10-26, #733). Use `gh api repos/shizotech/shizoscript3_source/...` (`issues`,
+(GraphQL) answer 403 (2026-10-26, #733); `gh api -X GET search/issues -f q='repo:shizotech/shizoscript3_source ...'` works
+again (2026-11-17, #943). Use `gh api repos/shizotech/shizoscript3_source/...` (`issues`,
 `issues/<n>/comments`, `pulls?state=all`, `issues/<n>/labels`) or the GitHub MCP tools. The Ubuntu packages of
 `_testing/linux_app/build.sh` need an `apt-get update` first in a fresh container.
 
@@ -60,11 +61,16 @@ the task. The binaries in `x64\Release` still come from the build machine; the c
   done or tracked in another open issue. Otherwise write the decision as a comment and leave the issue open. An agent
   asked to *list* issues that need a decision only lists them: it does not answer or close them. On 2026-11-04 about
   25 issues were closed with "Decision recorded" comments, and 12 of them had to be reopened (2026-11-07).
-- Daily view: #630 (open PRs, what each waits for), #625 (what broke or works again).
+- Daily view: #630 (open PRs, what each waits for), #625 (what broke or works again). The Windows and Mac tasks keep
+  one heartbeat comment each on #625 (`<!-- heartbeat-windows` / `<!-- heartbeat-macos`), updated on every run, also
+  without a change: its date shows whether the machine ran; `stable` moves only with fresh heartbeats (#943).
 - Pause or change a routine: claude.ai/code/routines; a scheduled task: the "Scheduled" section of the desktop app.
 - The prompts of the routines and of the machines' tasks are the source of their behaviour. Copies are kept in the repo
-  (`docs/routines/` for the PR precheck and the issue worker, the files named above for the machines): change both
-  together. Routines made over the API can only be edited by Marc on claude.ai/code/routines, not by an agent.
+  (`docs/routines/pr_precheck.md`, `docs/routines/issue_worker.md` and `docs/routines/pr_maintenance.md` for the cloud routines, the files named above for the machines): change both
+   together. Routines made over the API can only be edited by Marc on claude.ai/code/routines, not by an agent.
+- A cloud run branches from a fresh `origin/main`: `git fetch origin main` first. The clone of a routine can carry an
+  `origin/main` (and `main`) days older than the commit it checked out (2026-11-16, #1003: a branch made from it was
+  based on an old main, the stash had to move onto the real one).
 - What a run had to find out goes into the docs (`CLAUDE.md`, *Write down what you found out*): sessions and the issue
   worker write it in their PR (`/precheck` asks for it), unattended runs that may not push list it under **Learned**
   in their report and the next interactive session writes it down.

@@ -1,0 +1,746 @@
+//Scans of the venue made with a phone: the pictures a phone sends through the web remote (its page /scan,
+//engine/webremote/webremote.shio) become a Gaussian splat scan on the stage, and a finished scan (.ply / .splat of a
+//scanner app) a phone sends goes there too.
+//
+//  assets/Stage/Scans/<name>/images/frame_0001.jpg ...   the pictures of a scan (they stay: a scan can be built again)
+//  assets/Stage/Scans/<name>.ply                         the scan made from them (an object of kind "splat")
+//  assets/Stage/Scans/<name>.splat (.ply)                a finished scan a phone sent
+//
+//The build is Python (scan_build.py/src/__init__.py, its header says how): COLMAP (pycolmap) finds where the camera
+//was for each picture, the scan gets its floor at 0 and its size in metres, Brush trains the splats. It runs in the
+//Python server (engine/python/python_server.shio) in an environment uv makes the first time (asset.json: pycolmap),
+//Brush is one program file the script downloads (checked by its SHA-256) into the cache folder next to the
+//environments (pyenv_cache_root() + "/tools"). Both are installed once for every project, only after the user agreed
+//(stage_scan_install(): the Stage menu asks; STAGE_SCAN_SIZE).
+//
+//  stage_scan_begin(info)            a new job that receives: [name, kind ("frames" / "file"), order, quality, ext,
+//                                    device (what names the phone: it sends one scan at a time), device_name (shown)];
+//                                    returns the job, or a text why not
+//  stage_scan_put(job, n, body)      picture n (a JPEG) or part n of the file; true, or a text why not
+//  stage_scan_finish(job)            all is there: a file is put together and goes onto the stage, pictures are built
+//                                    (at once when the tools are installed, else the job waits: state "waiting")
+//  stage_scan_build(job)             builds a job that waits, failed or was stopped (its pictures are still there)
+//  stage_scan_cancel(job)            stops a job (what it received stays)
+//  stage_scan_tools()                [state ("unknown" / "missing" / "installing" / "ready" / "error"), env, trainer,
+//                                    status, progress, error]; stage_scan_check_tools() asks the file system
+//  stage_scan_install()              installs the environment and Brush on a thread
+//  stage_scan_jobs()                 the jobs, newest first; stage_scan_describe(job) for the phone and the queries
+//
+//A job: [id, name, kind, state, status, done, total, error, detail, warning, frames, bytes, dir, result, object (the
+//id of its object on the stage), device, order, quality, created]. state: "receiving", "waiting" (for the tools),
+//"building", "done", "error", "stopped".
+//
+//Threads: the requests of the phones (webserver threads), the build thread and the UI read and write the jobs. Counts
+//are changed under the section "stage_scan"; no fileio call is made while it is held (a section held across a fileio
+//call deadlocks, see engine/generators/asset_resolver.shio).
+//Test: _testing/stage_scan.shio.
+
+#include "../python/py_env"
+#include "../python/python_server"
+
+def stage_scan_run(job);
+def stage_scan_tools();
+def stage_scan_check_tools();
+def stage_scan_install_run();
+def stage_scan_dir();
+def stage_scan_configure();
+def stage_scan_build(job);
+def stage_scan_register(job, first);
+
+STAGE_SCAN_DIR = "assets/Stage/Scans";   //stage_scan_dir(): a test works in another folder
+STAGE_SCAN_SCRIPT = __DIR__ + "/scan_build.py/src/__init__.py";
+STAGE_SCAN_CONFIG = "configs/stage_scan.json";
+STAGE_SCAN_SIZE = "about 150 MB to download once, 400 MB on disk";
+STAGE_SCAN_MIN_FRAMES = 8;
+STAGE_SCAN_MAX_FRAMES = 400;
+STAGE_SCAN_MAX_FRAME_BYTES = 3000000;     //one picture (a JPEG of 1920 pixels is about 0.5 MB)
+STAGE_SCAN_PART_BYTES = 2000000;          //a part of a file a phone sends
+STAGE_SCAN_MAX_FILE_BYTES = 268435456;    //a finished scan: 256 MB (a .splat of 8 million splats)
+STAGE_SCAN_MAX_JOBS = 24;                 //jobs kept in the list (the oldest finished ones go; their files stay)
+STAGE_SCAN_TIMEOUT = 14400000;            //ms a build may take (4 hours)
+STAGE_SCAN_NAME_MAX = 40;
+//quality -> [steps of the training, splats at most, the long side of the pictures in pixels]
+STAGE_SCAN_QUALITIES = [
+	fast = [steps = 3000, max_splats = 400000, max_resolution = 1280],
+	normal = [steps = 7000, max_splats = 1000000, max_resolution = 1600],
+	fine = [steps = 15000, max_splats = 2000000, max_resolution = 1920],
+];
+STAGE_SCAN_FILE_EXTS = ["ply", "splat"];
+
+stage_scan_registry() {
+	g = std.global("stage_scan_registry");
+	reg = g.get();
+	if(std.is_none(reg)) {
+		g.set([jobs = std.json(), order = [], tools = [state = "unknown", env = false, trainer = "", status = "", progress = "", error = "", detail = ""],
+			options = std.json(), configured = false]);
+		reg = g.get();
+	}
+	return reg;
+}
+
+//Options of the build: [python (a Python that has pycolmap, instead of the uv environment), trainer (a command, a list
+//with {dataset}, {out}, {steps}, instead of Brush: it leaves .ply files in {out}, the newest is the scan), tools_dir,
+//camera_height (metres the phone was held above the floor, 1.5: the size of the scan comes from it), keep_work,
+//no_stage (the result is not put on the stage), dir (the folder of the scans instead of STAGE_SCAN_DIR)].
+//configs/stage_scan.json of the app sets them (read by stage_scan_configure(), not while drawing); a test sets them here
+stage_scan_options() {
+	return stage_scan_registry().options;
+}
+
+//Reads configs/stage_scan.json once (asks the file system)
+stage_scan_configure() {
+	reg = stage_scan_registry();
+	if(reg.configured)
+		return;
+	reg.configured = true;
+	try {
+		if(fileio.exists(STAGE_SCAN_CONFIG)) {
+			cfg = fileio.read_json(STAGE_SCAN_CONFIG);
+			if(std.is_json(cfg) && !std.is_list(cfg)) {
+				for(k, v : cfg)
+					reg.options[k] = v;
+			}
+		}
+	}
+	catch(e) {
+		std.warn("Scan: cannot read " + STAGE_SCAN_CONFIG + ": " + e);
+	}
+}
+
+stage_scan_dir() {
+	opts = stage_scan_registry().options;
+	return opts.has("dir") && opts.dir ? std.string(opts.dir) : STAGE_SCAN_DIR;
+}
+
+stage_scan_job(id) {
+	jobs = stage_scan_registry().jobs;
+	return jobs.has(id) ? jobs[id] : None;
+}
+
+//The jobs, newest first
+stage_scan_jobs() {
+	reg = stage_scan_registry();
+	out = [];
+	for(i = reg.order.size() - 1; i >= 0; i--) {
+		id = reg.order[i];
+		if(reg.jobs.has(id))
+			out.push_back(reg.jobs[id]);
+	}
+	return out;
+}
+
+stage_scan_busy() {
+	for(j : stage_scan_jobs()) {
+		if(j.state == "building")
+			return true;
+	}
+	return false;
+}
+
+//A name for the files of a scan: letters, digits, blank, - and _ of what the phone sent, "Scan" without any
+stage_scan_clean_name(text) {
+	out = "";
+	for(c : std.string(text ?? "").trim()) {
+		ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == " " || c == "-" || c == "_";
+		if(ok && out.size() < STAGE_SCAN_NAME_MAX)
+			out += c;
+	}
+	out = out.trim();
+	return out == "" ? "Scan" : out;
+}
+
+//A name no file or folder of assets/Stage/Scans and no job has yet: "Hall", "Hall 2", ...
+stage_scan_free_name(base) {
+	taken = std.json();
+	for(j : stage_scan_jobs())
+		taken[std.string(j.name).lowercase()] = true;
+	if(fileio.exists(stage_scan_dir())) {
+		for(f : fileio.files(stage_scan_dir(), false))
+			taken[std.string(fileio.pure_name(f)).lowercase()] = true;
+		for(d : fileio.dirs(stage_scan_dir(), false))
+			taken[std.string(fileio.file_name(d)).lowercase()] = true;
+	}
+	if(!taken.has(base.lowercase()))
+		return base;
+	for(i = 2; i < 10000; i++) {
+		n = base + " " + i;
+		if(!taken.has(n.lowercase()))
+			return n;
+	}
+	return base + " " + std.random_hash(4);
+}
+
+stage_scan_frame_path(job, n) {
+	t = std.string(n + 1);
+	for(t.size() < 4)
+		t = "0" + t;
+	return job.dir + "/images/frame_" + t + ".jpg";
+}
+
+stage_scan_part_path(job, n) {
+	return job.dir + ".parts/part_" + n;
+}
+
+//What a phone (and a query) sees of a job
+stage_scan_describe(j) {
+	return [id = j.id, name = j.name, kind = j.kind, state = j.state, status = j.status, done = j.done, total = j.total,
+		error = j.error, warning = j.warning, frames = j.frames, bytes = j.bytes, result = j.result, object = j.object,
+		device = j.device_name, quality = j.quality, created = j.created];
+}
+
+stage_scan_register(job, first = false) {
+	reg = stage_scan_registry();
+	managed _grd = std.critical_section("stage_scan");
+	reg.jobs[job.id] = job;
+	if(first)
+		reg.order.insert(0, job.id);
+	else
+		reg.order.push_back(job.id);
+}
+
+//The oldest jobs that ended go from the list when it is long (their files stay); a job that receives and got nothing
+//for two minutes is stopped (the phone went away)
+stage_scan_trim() {
+	reg = stage_scan_registry();
+	managed _grd = std.critical_section("stage_scan");
+	for(k, r : reg.jobs) {
+		if(r.state == "receiving" && std.millis_steady() - r.touched > 120000) {
+			r.status = "";
+			r.state = "stopped";
+		}
+	}
+	for(i = 0; i < reg.order.size() && reg.order.size() > STAGE_SCAN_MAX_JOBS; i++) {
+		id = reg.order[i];
+		j = reg.jobs.has(id) ? reg.jobs[id] : None;
+		if(!j || j.state == "done" || j.state == "error" || j.state == "stopped") {
+			reg.order.erase(i);
+			if(j)
+				reg.jobs.erase(id);
+			i--;
+		}
+	}
+}
+
+stage_scan_begin(info) {
+	kind = std.string(info.kind ?? "frames");
+	if(kind != "frames" && kind != "file")
+		return "kind is frames or file.";
+	ext = "";
+	if(kind == "file") {
+		ext = std.string(info.ext ?? "").lowercase();
+		if(!STAGE_SCAN_FILE_EXTS.has_value(ext))
+			return "A finished scan is a .ply or a .splat file.";
+	}
+	//(a phone sends one scan at a time: one it began before and did not end is stopped)
+	for(j : stage_scan_jobs()) {
+		if(j.state == "receiving" && j.device == std.string(info.device ?? "")) {
+			j.status = "";
+			j.state = "stopped";
+		}
+	}
+	quality = std.string(info.quality ?? "normal");
+	if(!STAGE_SCAN_QUALITIES.has(quality))
+		quality = "normal";
+	if(!fileio.exists(stage_scan_dir()))
+		fileio.mkdir(stage_scan_dir());
+	name = stage_scan_free_name(stage_scan_clean_name(info.name ?? ""));
+	job = [id = std.random_hash(12), name = name, kind = kind, state = "receiving", status = "Receiving", done = 0, total = 0,
+		error = "", detail = "", warning = "", frames = 0, bytes = 0, dir = stage_scan_dir() + "/" + name, result = "", object = "",
+		device = std.string(info.device ?? ""), device_name = std.string(info.device_name ?? ""), order = std.string(info.order ?? "sequence") == "unordered" ? "unordered" : "sequence",
+		quality = quality, ext = ext, parts = 0, created = std.millis(), touched = std.millis_steady(), cancel = false];
+	fileio.mkdir(kind == "frames" ? job.dir + "/images" : job.dir + ".parts");
+	stage_scan_register(job);
+	stage_scan_trim();
+	return job;
+}
+
+//Picture n (0 based, a JPEG) or part n of the file of a job that receives
+stage_scan_put(job, n, body) {
+	if(!job || job.state != "receiving")
+		return "This scan does not take pictures any more.";
+	n = std.int(n);
+	size = body.size();
+	if(job.kind == "frames") {
+		if(n < 0 || n >= STAGE_SCAN_MAX_FRAMES)
+			return "A scan takes " + STAGE_SCAN_MAX_FRAMES + " pictures at most.";
+		if(size < 1000 || size > STAGE_SCAN_MAX_FRAME_BYTES)
+			return "A picture of a scan is a JPEG of up to " + std.int(STAGE_SCAN_MAX_FRAME_BYTES / 1000000) + " MB.";
+		//(a JPEG starts with FF D8 FF, in base64 "/9j/")
+		if(std.base64_encode(body.substr(0, 3)) != "/9j/")
+			return "A picture of a scan is a JPEG.";
+		fileio.write_text(stage_scan_frame_path(job, n), body);
+		managed _grd = std.critical_section("stage_scan");
+		job.frames = math.max(job.frames, n + 1);
+		job.bytes += size;
+		job.touched = std.millis_steady();
+		return true;
+	}
+	if(n != job.parts)
+		return "Part " + job.parts + " is the next one, not " + n + ".";
+	if(size < 1 || size > STAGE_SCAN_PART_BYTES + 65536)
+		return "A part of a file is up to " + std.int(STAGE_SCAN_PART_BYTES / 1000000) + " MB.";
+	if(job.bytes + size > STAGE_SCAN_MAX_FILE_BYTES)
+		return "A scan file is " + std.int(STAGE_SCAN_MAX_FILE_BYTES / 1048576) + " MB at most.";
+	if(n == 0 && job.ext == "ply" && body.substr(0, 3) != "ply")
+		return "This is no PLY file.";
+	fileio.write_text(stage_scan_part_path(job, n), body);
+	managed _grd = std.critical_section("stage_scan");
+	job.parts = n + 1;
+	job.bytes += size;
+	job.touched = std.millis_steady();
+	return true;
+}
+
+stage_scan_fail(job, error, detail = "") {
+	job.error = error;
+	job.detail = detail;
+	job.status = "";
+	job.state = "error";
+}
+
+//The engine (None in a test without one)
+stage_scan_engine() {
+	eng = std.global("engine").get();
+	return std.is_none(eng) || !eng ? None : eng;
+}
+
+//Puts the result of a job on the stage (at the origin: a scan built here has its floor at 0 and its middle there)
+stage_scan_to_stage(job) {
+	eng = stage_scan_engine();
+	if(!eng || stage_scan_options().no_stage)
+		return;
+	stage_models_refresh();
+	//a scan built again keeps its object
+	old = job.object ? stage_find(eng.stage, job.object) : None;
+	if(!old) {
+		for(q : eng.stage.objects) {
+			if(q.kind == "splat" && q.source == job.result)
+				old = q;
+		}
+	}
+	if(old)
+		job.object = old.id;
+	else {
+		//(named after its file, which has the name of the scan)
+		o = stage_add_model(eng.stage, job.result);
+		job.object = o.id;
+	}
+	eng.stage_changed();
+}
+
+//The parts of a file a phone sent, put together (in memory: at most STAGE_SCAN_MAX_FILE_BYTES)
+stage_scan_join(job) {
+	data = "";
+	for(i = 0; i < job.parts; i++)
+		data += fileio.read_text(stage_scan_part_path(job, i));
+	if(job.ext == "splat" && (data.size() == 0 || data.size() % 32 != 0)) {
+		stage_scan_fail(job, "This is no .splat file (32 bytes a splat).");
+		return false;
+	}
+	job.result = stage_scan_dir() + "/" + job.name + "." + job.ext;
+	fileio.write_text(job.result, data);
+	fileio.remove(job.dir + ".parts");
+	return true;
+}
+
+//All of a job is there. Returns true, or a text why it cannot go on
+stage_scan_finish(job) {
+	if(!job || job.state != "receiving")
+		return "This scan is not being received.";
+	if(job.kind == "file") {
+		if(job.parts == 0)
+			return "No file came.";
+		job.state = "building";
+		job.status = "Putting the file together";
+		if(!stage_scan_join(job))
+			return job.error;
+		stage_scan_to_stage(job);
+		job.status = "";
+		job.state = "done";
+		return true;
+	}
+	//(pictures that did not arrive leave gaps in the numbers: count the files)
+	count = 0;
+	for(f : fileio.files(job.dir + "/images", false)) {
+		if(std.string(f).ends(".jpg"))
+			count++;
+	}
+	job.frames = count;
+	if(count < STAGE_SCAN_MIN_FRAMES) {
+		stage_scan_fail(job, "A scan needs at least " + STAGE_SCAN_MIN_FRAMES + " pictures (" + count + " came).");
+		return job.error;
+	}
+	job.state = "waiting";
+	job.status = "Waiting for the scan tools";
+	if(stage_scan_check_tools().state == "ready")
+		stage_scan_build(job);
+	return true;
+}
+
+//Stops a job: receiving ends, a build is stopped (the script sees the file "cancel" in its folder)
+stage_scan_cancel(job) {
+	if(!job)
+		return false;
+	if(job.state == "receiving" || job.state == "waiting") {
+		job.status = "";
+		job.state = "stopped";
+		return true;
+	}
+	if(job.state == "building" && job.kind == "frames") {
+		job.cancel = true;
+		job.status = "Stopping";
+		fileio.write_text(job.dir + "/cancel", "1");
+		return true;
+	}
+	return false;
+}
+
+//Every build is told to stop, and up to wait_ms is waited for them (the app ends: the trainer is a process of the
+//Python server, which the end of the app kills; the trainer must have ended before)
+stage_scan_stop_all(wait_ms = 3000) {
+	told = false;
+	for(j : stage_scan_jobs()) {
+		if(j.state == "building" && stage_scan_cancel(j))
+			told = true;
+	}
+	end = std.millis_steady() + wait_ms;
+	for(told && stage_scan_busy() && std.millis_steady() < end)
+		std.sleep(50);
+}
+
+// =========================================================================
+// The tools: the Python environment (pycolmap) and the trainer (Brush)
+// =========================================================================
+
+stage_scan_tools() {
+	return stage_scan_registry().tools;
+}
+
+stage_scan_tools_dir() {
+	opts = stage_scan_options();
+	if(opts.has("tools_dir") && opts.tools_dir)
+		return std.string(opts.tools_dir);
+	return pyenv_cache_root(pyenv_config()) + "/tools";
+}
+
+//The Python of the build: [python, ready]. An override (options.python, or configs/python.json "python") is taken as it is
+stage_scan_python() {
+	opts = stage_scan_options();
+	if(opts.has("python") && opts.python)
+		return [python = opts.python, ready = true];
+	cfg = pyenv_config();
+	if(cfg.has("python") && cfg["python"])
+		return [python = cfg["python"], ready = true];
+	spec = pyenv_spec(STAGE_SCAN_SCRIPT);
+	py = spec.python ? spec.python : PYENV_DEFAULT_PYTHON;
+	root = pyenv_cache_root(cfg);
+	key = pyenv_key(py, spec.dependencies);
+	return [python = pyenv_venv_python(pyenv_env_dir(root, key)), ready = pyenv_ready(root, key) ? true : false];
+}
+
+//Where Brush is when it is installed, "" when not (the marker installed.json: written after the archive was checked)
+stage_scan_trainer_path() {
+	opts = stage_scan_options();
+	if(opts.has("trainer") && opts.trainer)
+		return "custom";
+	dir = stage_scan_tools_dir();
+	if(!fileio.exists(dir))
+		return "";
+	for(d : fileio.dirs(dir, false)) {
+		folder = dir + "/" + fileio.file_name(d);
+		if(!std.string(fileio.file_name(d)).starts("brush-") || !fileio.exists(folder + "/installed.json"))
+			continue;
+		for(exe : ["brush_app.exe", "brush_app"]) {
+			if(fileio.is_file(folder + "/" + exe))
+				return folder + "/" + exe;
+			for(sub : fileio.dirs(folder, false)) {
+				p = folder + "/" + fileio.file_name(sub) + "/" + exe;
+				if(fileio.is_file(p))
+					return p;
+			}
+		}
+	}
+	return "";
+}
+
+//Asks the file system what is installed (not while drawing). Returns the tools
+stage_scan_check_tools() {
+	stage_scan_configure();
+	t = stage_scan_tools();
+	if(t.state == "installing")
+		return t;
+	py = stage_scan_python();
+	t.env = py.ready;
+	t.trainer = py.ready ? stage_scan_trainer_path() : "";
+	if(t.env && t.trainer != "") {
+		t.state = "ready";
+		t.error = "";
+	}
+	else if(t.state != "error")
+		t.state = "missing";
+	return t;
+}
+
+//Installs the environment and Brush on a thread; the jobs that wait are built when it is done
+stage_scan_install() {
+	t = stage_scan_tools();
+	if(t.state == "installing")
+		return t;
+	t.state = "installing";
+	t.status = "Preparing the scan tools";
+	t.progress = "";
+	t.error = "";
+	t.detail = "";
+	worker = std.thread([]() {
+		stage_scan_install_run();
+	});
+	worker.run();
+	return t;
+}
+
+stage_scan_install_run() {
+	t = stage_scan_tools();
+	try {
+		python = "";
+		opts = stage_scan_options();
+		if(opts.has("python") && opts.python)
+			python = opts.python;
+		else {
+			e = pyenv_for_script(STAGE_SCAN_SCRIPT);
+			for(e.state == "building") {
+				pyenv_poll(e);
+				t.status = e.status_text;
+				t.progress = e.progress;
+				std.sleep(200);
+			}
+			if(e.state == "error" || e.state == "fallback") {
+				msg = e.error ? e.error : "uv could not make the environment";
+				t.detail = e.detail ?? "";
+				pyenv_forget(e);
+				t.error = "The scan tools could not be installed: " + msg;
+				t.state = "error";
+				return;
+			}
+			python = e.python;
+		}
+		t.env = true;
+		if(stage_scan_trainer_path() == "") {
+			t.status = "Downloading Brush";
+			t.progress = "";
+			server = PythonServer(STAGE_SCAN_SCRIPT, [python = python, timeout = 900000, start_timeout = 120000]);
+			server.on_event([t](ev) {
+				if(ev.name == "scan" && ev.data && ev.data.total > 0)
+					t.progress = std.int(ev.data.done / 1048576) + " of " + std.int(ev.data.total / 1048576) + " MB";
+			});
+			if(!server.start()) {
+				t.error = "The scan tools did not start: " + server.last_error();
+				t.state = "error";
+				server.stop();
+				return;
+			}
+			r = server.call("install_trainer", [stage_scan_tools_dir()], None, [timeout = 900000]);
+			server.stop();
+			if(!r.ok || !r.result.ok) {
+				t.error = r.ok ? std.string(r.result.error) : (r.error ? r.error : r.kind);
+				t.detail = r.ok ? "" : (r.traceback ?? "");
+				t.state = "error";
+				return;
+			}
+		}
+		t.trainer = stage_scan_trainer_path();
+		t.status = "";
+		t.progress = "";
+		t.state = t.trainer != "" ? "ready" : "error";
+		if(t.state == "error")
+			t.error = "Brush was installed but is not there.";
+		else {
+			for(j : stage_scan_jobs()) {
+				if(j.state == "waiting")
+					stage_scan_build(j);
+			}
+		}
+	}
+	catch(err) {
+		t.error = "The scan tools could not be installed: " + err;
+		t.state = "error";
+	}
+}
+
+// =========================================================================
+// The build
+// =========================================================================
+
+//Builds the scan of a job from its pictures, on a thread. A job that ended (done, error, stopped) is built again.
+//Returns true, or a text why not
+stage_scan_build(job) {
+	if(!job || job.kind != "frames")
+		return "This is no scan made of pictures.";
+	if(job.state == "building" || job.state == "receiving")
+		return "This scan is busy.";
+	if(stage_scan_busy()) {
+		//(one build at a time: the graphics card trains one scan)
+		job.state = "waiting";
+		job.status = "Waiting for the scan before it";
+		return true;
+	}
+	job.state = "building";
+	job.status = "Starting";
+	job.error = "";
+	job.detail = "";
+	job.warning = "";
+	job.done = 0;
+	job.total = 0;
+	job.cancel = false;
+	worker = std.thread([job]() {
+		stage_scan_run(job);
+		//the next one that waits
+		if(stage_scan_tools().state == "ready") {
+			for(j : stage_scan_jobs()) {
+				if(j.state == "waiting" && !stage_scan_busy()) {
+					stage_scan_build(j);
+					break;
+				}
+			}
+		}
+	});
+	worker.run();
+	return true;
+}
+
+stage_scan_run(job) {
+	server = None;
+	try {
+		if(fileio.exists(job.dir + "/cancel"))
+			fileio.remove(job.dir + "/cancel");
+		py = stage_scan_python();
+		if(!py.ready) {
+			job.state = "waiting";
+			job.status = "Waiting for the scan tools";
+			return;
+		}
+		opts = stage_scan_options();
+		q = STAGE_SCAN_QUALITIES[job.quality];
+		job.result = stage_scan_dir() + "/" + job.name + ".ply";
+		args = [job = job.id, result = fileio.absolute_path(job.result), order = job.order, steps = q.steps,
+			max_splats = q.max_splats, max_resolution = q.max_resolution];
+		trainer = stage_scan_trainer_path();
+		if(opts.has("trainer") && opts.trainer)
+			args.trainer = opts.trainer;
+		else if(trainer != "")
+			args.brush = fileio.absolute_path(trainer);
+		if(opts.has("camera_height") && opts.camera_height)
+			args.camera_height = opts.camera_height;
+		if(opts.has("keep_work") && opts.keep_work)
+			args.keep_work = true;
+		server = PythonServer(STAGE_SCAN_SCRIPT, [python = py.python, timeout = STAGE_SCAN_TIMEOUT, start_timeout = 120000]);
+		server.on_event([job](ev) {
+			if(ev.name != "scan" || !ev.data || job.cancel)
+				return;
+			job.status = std.string(ev.data.text ?? "");
+			job.done = std.int(ev.data.done ?? 0);
+			job.total = std.int(ev.data.total ?? 0);
+		});
+		if(!server.start()) {
+			stage_scan_fail(job, "The scan tools did not start: " + server.last_error());
+			server.stop();
+			return;
+		}
+		r = server.call("build", [fileio.absolute_path(job.dir), args], None, [timeout = STAGE_SCAN_TIMEOUT]);
+		server.stop();
+		server = None;
+		if(!r.ok) {
+			//(COLMAP ends the whole process on some errors: "died", with what it wrote last)
+			stage_scan_fail(job, r.kind == "died" ? "The scan tools ended while building the scan." : (r.error ? r.error : r.kind), r.traceback ?? (r.error ?? ""));
+			return;
+		}
+		res = r.result;
+		if(!res.ok) {
+			if(res.cancelled) {
+				job.status = "";
+				job.state = "stopped";
+				return;
+			}
+			stage_scan_fail(job, std.string(res.error));
+			return;
+		}
+		job.warning = std.string(res.warning ?? "");
+		job.detail = "kind " + std.string(res.kind) + ", " + std.int(res.placed ?? 0) + " of " + std.int(res.images ?? 0) + " pictures, floor " +
+			(res.floor ? "found" : "not found") + ", " + (res.scaled ? "sized by the height of the camera" : "not sized");
+		job.result_kind = std.string(res.kind);
+		job.placed = std.int(res.placed ?? 0);
+		stage_scan_to_stage(job);
+		job.status = "";
+		job.done = 1;
+		job.total = 1;
+		job.state = "done";
+	}
+	catch(err) {
+		if(server)
+			server.stop();
+		stage_scan_fail(job, "The scan failed: " + err);
+	}
+}
+
+//The scans whose pictures are in assets/Stage/Scans and that are in no job (made in an earlier run of VibeVJ): jobs
+//that can be built again. Asks the file system: not while drawing
+stage_scan_adopt() {
+	if(!fileio.exists(stage_scan_dir()))
+		return;
+	known = std.json();
+	for(j : stage_scan_jobs())
+		known[j.name] = true;
+	for(d : fileio.dirs(stage_scan_dir(), false)) {
+		name = std.string(fileio.file_name(d));
+		if(known.has(name) || name.ends(".parts") || !fileio.exists(stage_scan_dir() + "/" + name + "/images"))
+			continue;
+		count = 0;
+		for(f : fileio.files(stage_scan_dir() + "/" + name + "/images", false)) {
+			if(std.string(f).ends(".jpg"))
+				count++;
+		}
+		if(count < STAGE_SCAN_MIN_FRAMES)
+			continue;
+		built = fileio.is_file(stage_scan_dir() + "/" + name + ".ply");
+		job = [id = std.random_hash(12), name = name, kind = "frames", state = built ? "done" : "stopped", status = "", done = built ? 1 : 0,
+			total = built ? 1 : 0, error = "", detail = "", warning = "", frames = count, bytes = 0, dir = stage_scan_dir() + "/" + name,
+			result = built ? stage_scan_dir() + "/" + name + ".ply" : "", object = "", device = "", device_name = "", order = "sequence", quality = "normal",
+			ext = "", parts = 0, created = 0, touched = std.millis_steady(), cancel = false];
+		stage_scan_register(job, true);
+	}
+}
+
+//What the web remote calls (engine/webremote/webremote.shio, its member scans): the functions above as an object, so
+//that the web remote compiles without this file (its tests)
+class stage_scan_api {
+	begin(info) {
+		return stage_scan_begin(info);
+	}
+	put(found, n, body) {
+		return stage_scan_put(found, n, body);
+	}
+	finish(found) {
+		return stage_scan_finish(found);
+	}
+	cancel(found) {
+		return stage_scan_cancel(found);
+	}
+	job(id) {
+		return stage_scan_job(id);
+	}
+	jobs() {
+		stage_scan_trim();
+		return stage_scan_jobs();
+	}
+	describe(found) {
+		return stage_scan_describe(found);
+	}
+	//(the state as it was checked last: no file system here, the page asks every second)
+	tools() {
+		t = stage_scan_tools();
+		return [state = t.state, status = t.status, progress = t.progress, error = t.error, download = STAGE_SCAN_SIZE];
+	}
+	limits() {
+		return [min_frames = STAGE_SCAN_MIN_FRAMES, max_frames = STAGE_SCAN_MAX_FRAMES, max_frame_bytes = STAGE_SCAN_MAX_FRAME_BYTES,
+			part_bytes = STAGE_SCAN_PART_BYTES, max_file_bytes = STAGE_SCAN_MAX_FILE_BYTES];
+	}
+}
