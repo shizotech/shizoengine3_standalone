@@ -83,7 +83,7 @@ and `projects/`. `shizotech/` is the read-only bundled runtime; do not edit it.
 ## Extend and automate
 
 - **Write a generator** — add an asset under `VibeVJ/assets/Generators/`: a script asset (`<Name>.asset/src/__init__.shio`), a
-  shader (`<Name>.asset/src/__init__.glsl`), a Python generator (`<Name>.py/src/__init__.py`), a native asset (`<Name>.asset/src/__init.native`,
+  shader (`<Name>.glsl/src/__init__.glsl`), a Python generator (`<Name>.py/src/__init__.py`), a native asset (`<Name>.asset/src/__init.native`,
   a C ABI plugin in C/C++/Rust/Zig) or an FFGL plugin (`.dll`, `.bundle` or `.so` in `VibeVJ/assets/FFGL/`). Textures
   (`.png`, `.jpg`), `.txt` files and videos (`.mp4`, `.mov`, `.mkv`, `.webm`, ...) are generators too. Script assets have two
   forms: class assets derive from `GeneratorModule` and export `create(generator, node)` (the required method is
