@@ -30,9 +30,9 @@ It is written in ShizoScript 3 and GLSL, is built on two core ideas:
 | **Projection mapping and LEDs** | [MapLab](VibeVJ/wiki/Output-and-Devices.md#maplab) maps several slices of inputs to outputs with warp grids, masks, edge blending and effects. LEDMapper draws strips, bars and matrices from a picture onto [Art-Net/DMX](VibeVJ/wiki/Output-and-Devices.md#art-net) or fixtures; LEDController and Philips Hue outputs are included. |
 | **Lighting desk** | A [lighting desk](VibeVJ/wiki/Lighting-Desk.md) for physical and virtual lamps: programmer, palettes, cue stacks and executors. Virtual lamps can stand for MapLab slices or shader looks, so light and projection follow the same cues. Phaser effects, DJ phrases and cue triggers are built in. |
 | **3D stage and fixtures** | Set up real and virtual lamps in the [fixture setup](VibeVJ/wiki/Output-and-Devices.md#fixtures) and see moving heads, pars and LED bars in its 3D view. The [Stage](VibeVJ/wiki/Stage.md) places the room, truss and set as 3D models (STEP, 3MF, STL, OBJ, GLB and point clouds/splats). |
-| **DJ booth** | Read Pioneer Pro DJ Link (and Denon StageLinQ) data through DJ Watch or a network card: tempo, beats, bars, phrases, drops, cues, deck artwork and DJ mixer faders/EQ. Use [DJ Link phrases](VibeVJ/wiki/Lighting-Desk.md#dj-link-phrases) to start cues, send deck timecode/TCNet, or output DJ events as MIDI (SoundSwitch). |
+| **DJ booth** | Read Pioneer Pro DJ Link through DJ Watch or a network card, and Denon StageLinQ players through a network card (*Source* › *Network card*): tempo, beats, bars, phrases, drops, cues, deck artwork and DJ mixer faders/EQ. Start cues at [DJ Link phrases](VibeVJ/wiki/Lighting-Desk.md#dj-link-phrases), send deck [timecode](VibeVJ/wiki/Timeline.md#timecode-from-the-decks) and [TCNet](VibeVJ/wiki/Timeline.md#tcnet) from the timeline, or output DJ events as [MIDI](VibeVJ/wiki/Output-and-Devices.md#dj-midi-out) (SoundSwitch). |
 | **MIDI and web remote** | [MIDI learn/mapping](VibeVJ/wiki/MIDI.md) maps controllers to any notched control and feeds hardware back (motor faders, lights). A phone or tablet controls transport, blackout and clips through the [web remote](VibeVJ/wiki/Web-Remote.md). |
-| **Agents and extension** | Connect an AI agent through the MCP server and `vibevj_*` tools; an agent can inspect and edit the graph, change controls, play clips and run the show. New generators are assets — scripts, shaders, Python, native C ABI or FFGL — written in ShizoScript 3. |
+| **Agents and extension** | Connect an AI agent through the MCP server and `vibevj_*` tools; an agent can inspect and edit the graph, change controls, play clips and run the show. New generators are assets: ShizoScript 3 scripts and GLSL shaders, Python scripts, native C ABI plugins (C/C++/Rust/Zig) or FFGL plugins (`.dll`, `.bundle`, `.so`). |
 
 ## Gallery
 
@@ -61,7 +61,7 @@ For usage, start with [Getting started](VibeVJ/wiki/Getting-Started.md), then [T
 ├── VibeVJ.exe             # portable runtime (Windows)
 ├── VibeVJ/                # app source: __init__.shio, assets/, engine/, src/, wiki/, projects/, ...
 ├── shizotech/             # bundled ShizoScript standard library and native modules
-├── AGENTS.MD              # onboarding copy (also VibeVJ/AGENTS.MD)
+├── AGENTS.MD              # older onboarding copy (also VibeVJ/AGENT_README.MD)
 └── README.md
 ```
 
@@ -82,18 +82,22 @@ and `projects/`. `shizotech/` is the read-only bundled runtime; do not edit it.
 
 ## Extend and automate
 
-- **Write a generator** — add an asset under `VibeVJ/assets/Generators/` (or a `.glsl`, `.py`, `.native`, `.ffgl`, `.png`,
-  `.txt` or `.video` asset). Class assets derive from `GeneratorModule` and export `create(generator, node)`; legacy
-  assets use the optional hooks (`entry`, `dispatcher`, `save_state`, `load_state`, ...). Extension loaders live in
-  `VibeVJ/engine/generators/extensions/`; the contract and examples are in the [authoring guides](VibeVJ/assets/ASSET_GUIDE.MD).
+- **Write a generator** — add an asset under `VibeVJ/assets/Generators/`: a script asset (`<Name>.asset/src/__init__.shio`), a
+  shader (`<Name>.asset/src/__init__.glsl`), a Python generator (`<Name>.py/src/__init__.py`), a native asset (`<Name>.asset/src/__init.native`,
+  a C ABI plugin in C/C++/Rust/Zig) or an FFGL plugin (`.dll`, `.bundle` or `.so` in `VibeVJ/assets/FFGL/`). Textures
+  (`.png`, `.jpg`), `.txt` files and videos (`.mp4`, `.mov`, `.mkv`, `.webm`, ...) are generators too. Script assets have two
+  forms: class assets derive from `GeneratorModule` and export `create(generator, node)` (the required method is
+  `build(generator, node)`); legacy assets use the optional hooks (`entry`, `dispatcher`, `save_state`, `load_state`, ...).
+  Extension loaders live in `VibeVJ/engine/generators/extensions/`; the contract and examples are in the
+  [authoring guides](VibeVJ/assets/ASSET_GUIDE.MD).
 - **Compose the UI** — views are generators too: Patchview, Clipview, CueList, Tabview, Links and Show split into
   areas, drag/drop and presets. Save a view or an area as a preset and reuse it in other projects.
-- **Drive it with an agent** — VibeVJ exposes `vibevj_*` tools over MCP when the MCP server is enabled in Settings;
+- **Drive it with an agent** — VibeVJ exposes `vibevj_*` tools over MCP when the server is started in the sidebar's *AI* tab › *MCP* tab (*Start server*);
   the repository's `VibeVJ/.agent/skills/` and [agent onboarding](VibeVJ/AGENTS.MD) describe the workflow. Agents, MIDI and
   ShizoScript all edit the same generator graph and parameters.
 
 ## License and notes
 
 - Distributed under the **Non-Commercial Software License v1.1** (`LICENSE.md`, the same text as the PDF at the root); third-party components (FFmpeg and the bundled libraries) are described in `THIRD_PARTY_NOTICES.md`.
-- `shizotech/` is the bundled ShizoScript standard library — reference only, do not edit it. `{source_prefix}engine/assets/` and `{source_prefix}engine/processes/` are engine-internal glue; do not change them.
+- `shizotech/` is the bundled ShizoScript standard library — reference only, do not edit it. `VibeVJ/engine/assets/` and `VibeVJ/engine/processes/` are engine-internal glue; do not change them.
 - Screenshots are the current pages of `VibeVJ/wiki/media/`. Start at [VibeVJ/wiki/README.md](VibeVJ/wiki/README.md).
